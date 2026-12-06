@@ -138,6 +138,19 @@ impl MboxEntryAppendError {
             _ => None,
         }
     }
+
+    /// The mbox this append found replaced behind its locks, if any.
+    pub fn mbox_replaced(&self) -> Option<&MboxFsPath> {
+        match self {
+            Self::Replaced(path) => Some(path),
+            Self::NotFound(_)
+            | Self::NotMbox(_)
+            | Self::Unreadable(_)
+            | Self::Lock(_)
+            | Self::Unlock(_)
+            | Self::Fs(_) => None,
+        }
+    }
 }
 
 /// A message to append.

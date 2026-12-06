@@ -32,6 +32,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Added `client::MboxClient` and `client::MboxClientAsync`, every coroutine as a method over one `run` an application implements on its own host (`mbox_create`, `mbox_delete`, `mbox_list`, `mbox_rename`, `index_sync`, `entry_get`, `entry_append`, `entry_update`, `entry_copy`, `entry_move`), and `client::IO`, the vocabulary token they run with.
 - Added `lock::host::MboxLockHost` (`std` feature), answering the lock group for an application's own host: dotlocks known by pid and inode, the fcntl lock taken on the descriptor `FsHost::hold` gives, and `abort` after a failed run.
 - Added `lock()` on the errors of the writes, the lock error a write failed with.
+- Added `mbox_replaced()` on the errors of the writes and on `MboxClientError`, the mbox a write found replaced behind its locks, whichever coroutine ran it.
+- Added `mbox_changing()` on `MboxIndexSyncError`, the errors of the update and the move, and `MboxClientError`, the mbox an index sync gave up on as changing.
 
 ### Fixed
 

@@ -79,6 +79,16 @@ impl From<MboxFsError> for MboxIndexSyncError {
     }
 }
 
+impl MboxIndexSyncError {
+    /// The mbox this sync found changing on every pass of its scan, if any.
+    pub fn mbox_changing(&self) -> Option<&MboxFsPath> {
+        match self {
+            Self::Changing(path) => Some(path),
+            Self::NotFound(_) | Self::Fs(_) => None,
+        }
+    }
+}
+
 /// Options of [`mbox_index_sync`].
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct MboxIndexSyncOptions {

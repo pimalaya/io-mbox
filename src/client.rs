@@ -286,6 +286,52 @@ impl MboxClientError {
             _ => None,
         }
     }
+
+    /// The mbox another program replaced behind the locks of a write,
+    /// whichever write it was, so a caller can tell a write to retry.
+    pub fn mbox_replaced(&self) -> Option<&MboxFsPath> {
+        match self {
+            Self::EntryAppend(err) => err.mbox_replaced(),
+            Self::EntryUpdate(err) => err.mbox_replaced(),
+            Self::EntryCopy(err) => err.mbox_replaced(),
+            Self::EntryMove(err) => err.mbox_replaced(),
+            Self::IndexSync(_)
+            | Self::EntryGet(_)
+            | Self::RangeCopy(_)
+            | Self::LockAcquire(_)
+            | Self::LockRelease(_)
+            | Self::MboxCreate(_)
+            | Self::MboxDelete(_)
+            | Self::MboxList(_)
+            | Self::MboxRename(_)
+            | Self::InvalidName(_)
+            | Self::MessageNotFound(_)
+            | Self::Transport(_) => None,
+        }
+    }
+
+    /// The mbox another program kept changing under an index sync,
+    /// whichever coroutine synced it, so a caller can tell to retry later.
+    pub fn mbox_changing(&self) -> Option<&MboxFsPath> {
+        match self {
+            Self::IndexSync(err) => err.mbox_changing(),
+            Self::EntryUpdate(err) => err.mbox_changing(),
+            Self::EntryMove(err) => err.mbox_changing(),
+            Self::EntryGet(_)
+            | Self::EntryAppend(_)
+            | Self::EntryCopy(_)
+            | Self::RangeCopy(_)
+            | Self::LockAcquire(_)
+            | Self::LockRelease(_)
+            | Self::MboxCreate(_)
+            | Self::MboxDelete(_)
+            | Self::MboxList(_)
+            | Self::MboxRename(_)
+            | Self::InvalidName(_)
+            | Self::MessageNotFound(_)
+            | Self::Transport(_) => None,
+        }
+    }
 }
 
 /// Emits the [`MboxClient`] and [`MboxClientAsync`] surfaces from a single
@@ -809,7 +855,11 @@ mod tests {
         vec::Vec,
     };
 
-    use std::{env, fs, path::Path};
+    use std::{
+        env, fs,
+        io::{Seek, SeekFrom, Write},
+        path::Path,
+    };
 
     use io_free::{
         buffer::ReadBuffer,
@@ -1404,6 +1454,257 @@ body four
                 .lock_busy()
                 .is_none()
         );
+    }
+
+    /// Runs `coroutine` as [`hooked`] does, another program replacing the
+    /// mbox at `path` with [`REPLACEMENT`] once its fcntl lock is taken.
+    fn replaced_once_locked<F: Future>(coroutine: F, path: &MboxFsPath) -> F::Output {
+        let mut fs_host = FsHost::new();
+        let mut locks = MboxLockHost::new();
+        let mut locked = false;
+
+        hooked(coroutine, &mut fs_host, &mut locks, |hook| {
+            match hook {
+                Hook::Ask(MboxYield::Locks(MboxLocksYield::FcntlLock(locking))) => {
+                    locked = locking == path.as_str();
+                }
+                Hook::Ask(_) => {}
+                Hook::Answered if locked => {
+                    replace(path, REPLACEMENT);
+                    locked = false;
+                }
+                Hook::Answered => {}
+            }
+
+            false
+        })
+    }
+
+    /// Every write that found its mbox replaced names it through
+    /// `mbox_replaced`, whichever coroutine ran it; a rewrite stopped
+    /// during its copy back does not, its temporary file being to recover
+    /// first.
+    #[test]
+    fn a_replaced_mbox_is_found_under_any_write() {
+        let tmp = tempdir().unwrap();
+        let src = MboxFsPath::from(tmp.path().join("src"));
+        let dst = MboxFsPath::from(tmp.path().join("dst"));
+
+        let fill = || {
+            fs::write(src.as_str(), FIRST).unwrap();
+            fs::write(dst.as_str(), FIRST).unwrap();
+        };
+        fill();
+
+        let client = MboxClientStd::new(tmp.path());
+        let entries = client
+            .index_sync_by_name("src", None)
+            .unwrap()
+            .index
+            .entries;
+        let edits = BTreeMap::from([(entries[0].id.clone(), MboxEntryUpdateEdit::Remove)]);
+        let items = [MboxEntryAppendItem {
+            contents: b"Subject: five\n\nbody five\n".to_vec(),
+            ..Default::default()
+        }];
+
+        let append_opts = MboxEntryAppendOptions::default();
+        let append = mbox_entry_append(IO, &dst, &items, &append_opts, now());
+        let err = MboxClientError::from(replaced_once_locked(append, &dst).unwrap_err());
+        assert!(
+            matches!(
+                &err,
+                MboxClientError::EntryAppend(MboxEntryAppendError::Replaced(_))
+            ),
+            "{err:?}"
+        );
+        assert_eq!(err.mbox_replaced(), Some(&dst));
+        assert!(err.mbox_changing().is_none());
+
+        fill();
+        let copy_opts = MboxEntryCopyOptions::default();
+        let copy = mbox_entry_copy(IO, &src, &dst, &entries[..1], &copy_opts, now());
+        let err = MboxClientError::from(replaced_once_locked(copy, &dst).unwrap_err());
+        assert!(
+            matches!(
+                &err,
+                MboxClientError::EntryCopy(MboxEntryCopyError::Append(
+                    MboxEntryAppendError::Replaced(_)
+                ))
+            ),
+            "{err:?}"
+        );
+        assert_eq!(err.mbox_replaced(), Some(&dst));
+
+        fill();
+        let update_opts = MboxEntryUpdateOptions::default();
+        let update = mbox_entry_update(IO, &src, &edits, None, &update_opts, now());
+        let err = MboxClientError::from(replaced_once_locked(update, &src).unwrap_err());
+        assert!(
+            matches!(
+                &err,
+                MboxClientError::EntryUpdate(MboxEntryUpdateError::Replaced(_))
+            ),
+            "{err:?}"
+        );
+        assert_eq!(err.mbox_replaced(), Some(&src));
+        assert!(err.mbox_changing().is_none());
+
+        fill();
+        let move_opts = MboxEntryMoveOptions::default();
+        let r#move = mbox_entry_move(IO, &src, &dst, &entries[..1], None, &move_opts, now());
+        let err = MboxClientError::from(replaced_once_locked(r#move, &dst).unwrap_err());
+        assert!(
+            matches!(
+                &err,
+                MboxClientError::EntryMove(MboxEntryMoveError::Copy(MboxEntryCopyError::Append(
+                    MboxEntryAppendError::Replaced(_)
+                )))
+            ),
+            "{err:?}"
+        );
+        assert_eq!(err.mbox_replaced(), Some(&dst));
+
+        fill();
+        let r#move = mbox_entry_move(IO, &src, &dst, &entries[..1], None, &move_opts, now());
+        let err = MboxClientError::from(replaced_once_locked(r#move, &src).unwrap_err());
+        assert!(
+            matches!(
+                &err,
+                MboxClientError::EntryMove(MboxEntryMoveError::Update(
+                    MboxEntryUpdateError::Replaced(_)
+                ))
+            ),
+            "{err:?}"
+        );
+        assert_eq!(err.mbox_replaced(), Some(&src));
+
+        let (result, _, _) = update_replaced(Replace::HalfWay);
+        let err = MboxClientError::from(result.unwrap_err());
+        let MboxClientError::EntryUpdate(MboxEntryUpdateError::Interrupted { source, .. }) = &err
+        else {
+            panic!("expected the temporary file kept, got {err:?}");
+        };
+        assert!(source.mbox_replaced().is_some());
+        assert!(err.mbox_replaced().is_none());
+    }
+
+    /// Runs `coroutine` as [`hooked`] does, another program rewriting in
+    /// place the sender of the first message of the mbox at `path` after
+    /// the first 16-byte read of each scan: every pass finds the part it
+    /// scanned changed.
+    fn changing_on_every_pass<F: Future>(coroutine: F, path: &MboxFsPath) -> F::Output {
+        let mut fs_host = FsHost::new();
+        let mut locks = MboxLockHost::new();
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .open(path.as_str())
+            .unwrap();
+        let mut sender = b'a';
+        let mut scanning = false;
+
+        hooked(coroutine, &mut fs_host, &mut locks, |hook| {
+            match hook {
+                Hook::Ask(ask) => {
+                    scanning = matches!(
+                        ask,
+                        MboxYield::Fs(FsYield::FileReadRange(read))
+                            if read.path == path.as_str() && read.offset == 0 && read.len == 16
+                    );
+                }
+                Hook::Answered if scanning => {
+                    sender = if sender == b'a' { b'z' } else { b'a' };
+                    file.seek(SeekFrom::Start(5)).unwrap();
+                    file.write_all(&[sender]).unwrap();
+                }
+                Hook::Answered => {}
+            }
+
+            false
+        })
+    }
+
+    /// Every sync that gave up on an mbox changing under its scan names it
+    /// through `mbox_changing`, whichever coroutine ran it; a sync failing
+    /// otherwise does not.
+    #[test]
+    fn a_changing_mbox_is_found_under_any_sync() {
+        let tmp = tempdir().unwrap();
+        let src = MboxFsPath::from(tmp.path().join("src"));
+        let dst = MboxFsPath::from(tmp.path().join("dst"));
+        fs::write(src.as_str(), FIRST).unwrap();
+        fs::write(dst.as_str(), FIRST).unwrap();
+
+        let client = MboxClientStd::new(tmp.path());
+        let entries = client
+            .index_sync_by_name("src", None)
+            .unwrap()
+            .index
+            .entries;
+        let edits = BTreeMap::from([(entries[0].id.clone(), MboxEntryUpdateEdit::Remove)]);
+
+        let sync_opts = MboxIndexSyncOptions {
+            chunk_size: Some(16),
+            ..Default::default()
+        };
+        let sync = mbox_index_sync(IO, &src, None, &sync_opts);
+        let err = MboxClientError::from(changing_on_every_pass(sync, &src).unwrap_err());
+        assert!(
+            matches!(
+                &err,
+                MboxClientError::IndexSync(MboxIndexSyncError::Changing(_))
+            ),
+            "{err:?}"
+        );
+        assert_eq!(err.mbox_changing(), Some(&src));
+        assert!(err.mbox_replaced().is_none());
+
+        fs::write(src.as_str(), FIRST).unwrap();
+        let update_opts = MboxEntryUpdateOptions {
+            chunk_size: Some(16),
+            ..Default::default()
+        };
+        let update = mbox_entry_update(IO, &src, &edits, None, &update_opts, now());
+        let err = MboxClientError::from(changing_on_every_pass(update, &src).unwrap_err());
+        assert!(
+            matches!(
+                &err,
+                MboxClientError::EntryUpdate(MboxEntryUpdateError::Sync(
+                    MboxIndexSyncError::Changing(_)
+                ))
+            ),
+            "{err:?}"
+        );
+        assert_eq!(err.mbox_changing(), Some(&src));
+        assert!(err.mbox_replaced().is_none());
+
+        fs::write(src.as_str(), FIRST).unwrap();
+        let move_opts = MboxEntryMoveOptions {
+            chunk_size: Some(16),
+            ..Default::default()
+        };
+        let r#move = mbox_entry_move(IO, &src, &dst, &entries[1..2], None, &move_opts, now());
+        let err = MboxClientError::from(changing_on_every_pass(r#move, &src).unwrap_err());
+        assert!(
+            matches!(
+                &err,
+                MboxClientError::EntryMove(MboxEntryMoveError::Update(MboxEntryUpdateError::Sync(
+                    MboxIndexSyncError::Changing(_)
+                )))
+            ),
+            "{err:?}"
+        );
+        assert_eq!(err.mbox_changing(), Some(&src));
+
+        let err = client.index_sync_by_name("missing", None).unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                MboxClientError::IndexSync(MboxIndexSyncError::NotFound(_))
+            ),
+            "{err:?}"
+        );
+        assert!(err.mbox_changing().is_none());
     }
 
     #[test]

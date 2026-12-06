@@ -236,6 +236,44 @@ impl MboxEntryUpdateError {
             _ => None,
         }
     }
+
+    /// The mbox this update found replaced behind its locks, if any.
+    ///
+    /// None once the rewrite kept or left its temporary file, whatever
+    /// stopped it: that file is dealt with first, a retry is not enough.
+    pub fn mbox_replaced(&self) -> Option<&MboxFsPath> {
+        match self {
+            Self::Replaced(path) => Some(path),
+            Self::NotFound(_)
+            | Self::MessageNotFound(_)
+            | Self::Stale(_)
+            | Self::Lock(_)
+            | Self::Unlock(_)
+            | Self::Sync(_)
+            | Self::Copy(_)
+            | Self::Fs(_)
+            | Self::Interrupted { .. }
+            | Self::TempLeft { .. } => None,
+        }
+    }
+
+    /// The mbox this update found changing on every pass of its sync, if
+    /// any.
+    pub fn mbox_changing(&self) -> Option<&MboxFsPath> {
+        match self {
+            Self::Sync(err) => err.mbox_changing(),
+            Self::NotFound(_)
+            | Self::MessageNotFound(_)
+            | Self::Stale(_)
+            | Self::Replaced(_)
+            | Self::Lock(_)
+            | Self::Unlock(_)
+            | Self::Copy(_)
+            | Self::Fs(_)
+            | Self::Interrupted { .. }
+            | Self::TempLeft { .. } => None,
+        }
+    }
 }
 
 /// What to do to one message.

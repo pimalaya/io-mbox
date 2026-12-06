@@ -72,6 +72,14 @@ impl MboxEntryCopyError {
             Self::Get(_) => None,
         }
     }
+
+    /// The mbox this copy found replaced behind its locks, if any.
+    pub fn mbox_replaced(&self) -> Option<&MboxFsPath> {
+        match self {
+            Self::Append(err) => err.mbox_replaced(),
+            Self::Get(_) => None,
+        }
+    }
 }
 
 /// Options of [`mbox_entry_copy`].

@@ -75,6 +75,22 @@ impl MboxEntryMoveError {
             Self::Update(err) => err.lock(),
         }
     }
+
+    /// The mbox this move found replaced behind its locks, if any.
+    pub fn mbox_replaced(&self) -> Option<&MboxFsPath> {
+        match self {
+            Self::Copy(err) => err.mbox_replaced(),
+            Self::Update(err) => err.mbox_replaced(),
+        }
+    }
+
+    /// The mbox this move found changing on every pass of its sync, if any.
+    pub fn mbox_changing(&self) -> Option<&MboxFsPath> {
+        match self {
+            Self::Update(err) => err.mbox_changing(),
+            Self::Copy(_) => None,
+        }
+    }
 }
 
 /// Options of [`mbox_entry_move`].
