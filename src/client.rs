@@ -17,7 +17,7 @@
 //! [`TimeHost`]: pimalaya_stream::time::TimeHost
 //! [`MboxLockHost`]: crate::lock::host::MboxLockHost
 
-use core::{error::Error, future::Future, time::Duration};
+use core::{error::Error, fmt, future::Future, time::Duration};
 
 use alloc::{
     boxed::Box,
@@ -49,7 +49,6 @@ use io_free::{
 };
 #[cfg(feature = "std")]
 use pimalaya_stream::{fs::FsHost, time::TimeHost};
-use thiserror::Error;
 
 use crate::{
     coroutine::Mbox,
@@ -92,59 +91,164 @@ use crate::{
 };
 
 /// Failure causes returned by a [`MboxClient`] or a [`MboxClientAsync`].
-#[derive(Debug, Error)]
+#[derive(Debug)]
 pub enum MboxClientError {
     /// The index sync coroutine failed.
-    #[error(transparent)]
-    IndexSync(#[from] MboxIndexSyncError),
+    IndexSync(MboxIndexSyncError),
     /// The entry get coroutine failed.
-    #[error(transparent)]
-    EntryGet(#[from] MboxEntryGetError),
+    EntryGet(MboxEntryGetError),
     /// The entry append coroutine failed.
-    #[error(transparent)]
-    EntryAppend(#[from] MboxEntryAppendError),
+    EntryAppend(MboxEntryAppendError),
     /// The entry update coroutine failed.
-    #[error(transparent)]
-    EntryUpdate(#[from] MboxEntryUpdateError),
+    EntryUpdate(MboxEntryUpdateError),
     /// The entry copy coroutine failed.
-    #[error(transparent)]
-    EntryCopy(#[from] MboxEntryCopyError),
+    EntryCopy(MboxEntryCopyError),
     /// The entry move coroutine failed.
-    #[error(transparent)]
-    EntryMove(#[from] MboxEntryMoveError),
+    EntryMove(MboxEntryMoveError),
     /// The range copy coroutine failed.
-    #[error(transparent)]
-    RangeCopy(#[from] MboxRangeCopyError),
+    RangeCopy(MboxRangeCopyError),
     /// The lock acquire coroutine failed.
-    #[error(transparent)]
-    LockAcquire(#[from] MboxLockAcquireError),
+    LockAcquire(MboxLockAcquireError),
     /// The lock release coroutine failed.
-    #[error(transparent)]
-    LockRelease(#[from] MboxLockReleaseError),
+    LockRelease(MboxLockReleaseError),
     /// The mbox create coroutine failed.
-    #[error(transparent)]
-    Create(#[from] MboxCreateError),
+    MboxCreate(MboxCreateError),
     /// The mbox delete coroutine failed.
-    #[error(transparent)]
-    Delete(#[from] MboxDeleteError),
+    MboxDelete(MboxDeleteError),
     /// The mbox list coroutine failed.
-    #[error(transparent)]
-    List(#[from] MboxListError),
+    MboxList(MboxListError),
     /// The mbox rename coroutine failed.
-    #[error(transparent)]
-    Rename(#[from] MboxRenameError),
+    MboxRename(MboxRenameError),
     /// The name stands for no mbox below the root: it is empty, holds a
     /// NUL or a `.` or `..` segment, or names a dotlock or a summary.
-    #[error(
-        "Mbox name {0:?} is invalid: empty, holding a NUL or a `.` or `..` segment, or named like a `.lock` or `.msf` side file"
-    )]
     InvalidName(String),
     /// No message has this id.
-    #[error("Mbox message {0} not found")]
     MessageNotFound(String),
     /// The host failed on its own, outside any request it answered.
-    #[error(transparent)]
     Transport(Box<dyn Error + Send + Sync>),
+}
+
+impl MboxClientError {
+    /// The coroutine error this one forwards, if any.
+    fn inner(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::IndexSync(err) => Some(err),
+            Self::EntryGet(err) => Some(err),
+            Self::EntryAppend(err) => Some(err),
+            Self::EntryUpdate(err) => Some(err),
+            Self::EntryCopy(err) => Some(err),
+            Self::EntryMove(err) => Some(err),
+            Self::RangeCopy(err) => Some(err),
+            Self::LockAcquire(err) => Some(err),
+            Self::LockRelease(err) => Some(err),
+            Self::MboxCreate(err) => Some(err),
+            Self::MboxDelete(err) => Some(err),
+            Self::MboxList(err) => Some(err),
+            Self::MboxRename(err) => Some(err),
+            Self::Transport(err) => Some(&**err),
+            Self::InvalidName(_) | Self::MessageNotFound(_) => None,
+        }
+    }
+}
+
+impl fmt::Display for MboxClientError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidName(name) => write!(
+                f,
+                "Mbox name {name:?} is invalid: empty, holding a NUL or a `.` or `..` segment, or named like a `.lock` or `.msf` side file"
+            ),
+            Self::MessageNotFound(id) => write!(f, "Mbox message {id} not found"),
+            _ => match self.inner() {
+                Some(err) => fmt::Display::fmt(err, f),
+                None => Ok(()),
+            },
+        }
+    }
+}
+
+impl Error for MboxClientError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        self.inner().and_then(Error::source)
+    }
+}
+
+impl From<MboxIndexSyncError> for MboxClientError {
+    fn from(err: MboxIndexSyncError) -> Self {
+        Self::IndexSync(err)
+    }
+}
+
+impl From<MboxEntryGetError> for MboxClientError {
+    fn from(err: MboxEntryGetError) -> Self {
+        Self::EntryGet(err)
+    }
+}
+
+impl From<MboxEntryAppendError> for MboxClientError {
+    fn from(err: MboxEntryAppendError) -> Self {
+        Self::EntryAppend(err)
+    }
+}
+
+impl From<MboxEntryUpdateError> for MboxClientError {
+    fn from(err: MboxEntryUpdateError) -> Self {
+        Self::EntryUpdate(err)
+    }
+}
+
+impl From<MboxEntryCopyError> for MboxClientError {
+    fn from(err: MboxEntryCopyError) -> Self {
+        Self::EntryCopy(err)
+    }
+}
+
+impl From<MboxEntryMoveError> for MboxClientError {
+    fn from(err: MboxEntryMoveError) -> Self {
+        Self::EntryMove(err)
+    }
+}
+
+impl From<MboxRangeCopyError> for MboxClientError {
+    fn from(err: MboxRangeCopyError) -> Self {
+        Self::RangeCopy(err)
+    }
+}
+
+impl From<MboxLockAcquireError> for MboxClientError {
+    fn from(err: MboxLockAcquireError) -> Self {
+        Self::LockAcquire(err)
+    }
+}
+
+impl From<MboxLockReleaseError> for MboxClientError {
+    fn from(err: MboxLockReleaseError) -> Self {
+        Self::LockRelease(err)
+    }
+}
+
+impl From<MboxCreateError> for MboxClientError {
+    fn from(err: MboxCreateError) -> Self {
+        Self::MboxCreate(err)
+    }
+}
+
+impl From<MboxDeleteError> for MboxClientError {
+    fn from(err: MboxDeleteError) -> Self {
+        Self::MboxDelete(err)
+    }
+}
+
+impl From<MboxListError> for MboxClientError {
+    fn from(err: MboxListError) -> Self {
+        Self::MboxList(err)
+    }
+}
+
+impl From<MboxRenameError> for MboxClientError {
+    fn from(err: MboxRenameError) -> Self {
+        Self::MboxRename(err)
+    }
 }
 
 impl MboxClientError {
@@ -155,7 +259,7 @@ impl MboxClientError {
             Self::EntryUpdate(err) => err.lock(),
             Self::EntryCopy(err) => err.lock(),
             Self::EntryMove(err) => err.lock(),
-            Self::Delete(err) => err.lock(),
+            Self::MboxDelete(err) => err.lock(),
             Self::LockAcquire(err) => Some(err),
             _ => None,
         }
@@ -692,6 +796,7 @@ fn opens_mbox(path: &MboxFsPath) -> bool {
 #[cfg(all(test, feature = "std"))]
 mod tests {
     use core::{
+        error::Error,
         future::{Future, poll_fn},
         pin::pin,
     };
@@ -884,6 +989,10 @@ mod tests {
             let message = err.to_string();
             assert!(message.contains(&format!("temporary file kept at {kept}")));
             assert!(message.ends_with(&format!("it holds {mbox} from offset 0 on")));
+
+            let source = Error::source(&err).expect("the failure is the source");
+            let source = source.to_string();
+            assert!(!message.contains(&source), "{message} repeats {source}");
         }
     }
 
@@ -1209,7 +1318,7 @@ body four
         assert!(
             matches!(
                 &result,
-                Err(MboxClientError::List(MboxListError::NotDir(_)))
+                Err(MboxClientError::MboxList(MboxListError::NotDir(_)))
             ),
             "{result:?}"
         );
@@ -1278,7 +1387,7 @@ body four
                 crate::entry::copy::MboxEntryCopyError::Append(append),
             )),
             MboxClientError::EntryMove(MboxEntryMoveError::Update(update)),
-            MboxClientError::Delete(MboxDeleteError::Lock(busy.clone())),
+            MboxClientError::MboxDelete(MboxDeleteError::Lock(busy.clone())),
             MboxClientError::LockAcquire(busy),
         ];
         for err in errs {

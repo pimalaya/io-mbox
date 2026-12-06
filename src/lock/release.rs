@@ -1,8 +1,9 @@
 //! I/O-free coroutine releasing the locks of an mbox.
 
+use core::{error::Error, fmt};
+
 use io_free::{io::Io, vocab::Yields};
 use log::debug;
-use thiserror::Error;
 
 use crate::{
     coroutine::{MboxFsError, interrupted},
@@ -10,11 +11,32 @@ use crate::{
 };
 
 /// Failure causes of [`mbox_lock_release`].
-#[derive(Clone, Debug, Error)]
+#[derive(Clone, Debug)]
 pub enum MboxLockReleaseError {
     /// A lock request failed.
-    #[error(transparent)]
-    Fs(#[from] MboxFsError),
+    Fs(MboxFsError),
+}
+
+impl fmt::Display for MboxLockReleaseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Fs(err) => fmt::Display::fmt(err, f),
+        }
+    }
+}
+
+impl Error for MboxLockReleaseError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Fs(err) => err.source(),
+        }
+    }
+}
+
+impl From<MboxFsError> for MboxLockReleaseError {
+    fn from(err: MboxFsError) -> Self {
+        Self::Fs(err)
+    }
 }
 
 /// Releases the locks [`super::acquire::mbox_lock_acquire`] took, in

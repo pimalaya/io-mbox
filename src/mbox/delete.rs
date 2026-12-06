@@ -1,11 +1,10 @@
 //! I/O-free coroutine deleting an mbox file, under lock so no delivery
 //! lands in it while it goes. The Thunderbird summary beside it goes too.
 
-use core::time::Duration;
+use core::{error::Error, fmt, time::Duration};
 
 use io_free::io::Io;
 use log::debug;
-use thiserror::Error;
 
 use crate::{
     coroutine::{MboxFsError, MboxWallClock, MboxWriteIo, file_meta, file_remove},
@@ -20,20 +19,56 @@ use crate::{
 };
 
 /// Failure causes of [`mbox_delete`].
-#[derive(Clone, Debug, Error)]
+#[derive(Clone, Debug)]
 pub enum MboxDeleteError {
     /// The mbox does not exist.
-    #[error("Mbox delete failed: {0} not found")]
     NotFound(MboxFsPath),
     /// The locks could not be taken.
-    #[error(transparent)]
-    Lock(#[from] MboxLockAcquireError),
+    Lock(MboxLockAcquireError),
     /// The locks could not be released.
-    #[error(transparent)]
-    Unlock(#[from] MboxLockReleaseError),
+    Unlock(MboxLockReleaseError),
     /// A filesystem request failed.
-    #[error(transparent)]
-    Fs(#[from] MboxFsError),
+    Fs(MboxFsError),
+}
+
+impl fmt::Display for MboxDeleteError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotFound(path) => write!(f, "Mbox delete failed: {path} not found"),
+            Self::Lock(err) => fmt::Display::fmt(err, f),
+            Self::Unlock(err) => fmt::Display::fmt(err, f),
+            Self::Fs(err) => fmt::Display::fmt(err, f),
+        }
+    }
+}
+
+impl Error for MboxDeleteError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::NotFound(_) => None,
+            Self::Lock(err) => err.source(),
+            Self::Unlock(err) => err.source(),
+            Self::Fs(err) => err.source(),
+        }
+    }
+}
+
+impl From<MboxLockAcquireError> for MboxDeleteError {
+    fn from(err: MboxLockAcquireError) -> Self {
+        Self::Lock(err)
+    }
+}
+
+impl From<MboxLockReleaseError> for MboxDeleteError {
+    fn from(err: MboxLockReleaseError) -> Self {
+        Self::Unlock(err)
+    }
+}
+
+impl From<MboxFsError> for MboxDeleteError {
+    fn from(err: MboxFsError) -> Self {
+        Self::Fs(err)
+    }
 }
 
 impl MboxDeleteError {

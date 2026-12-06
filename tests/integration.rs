@@ -59,7 +59,7 @@ fn end_to_end() {
     client.mbox_create_by_name("lists/rust").unwrap();
     assert!(matches!(
         client.mbox_create_by_name("archive"),
-        Err(MboxClientError::Create(_))
+        Err(MboxClientError::MboxCreate(_))
     ));
 
     let names: Vec<String> = client
@@ -151,12 +151,12 @@ fn end_to_end() {
         .unwrap();
     assert!(matches!(
         client.mbox_rename_by_name("nope", "x"),
-        Err(MboxClientError::Rename(_))
+        Err(MboxClientError::MboxRename(_))
     ));
     client.mbox_delete_by_name("archive").unwrap();
     assert!(matches!(
         client.mbox_delete_by_name("archive"),
-        Err(MboxClientError::Delete(_))
+        Err(MboxClientError::MboxDelete(_))
     ));
 
     let names: Vec<String> = client
@@ -372,6 +372,37 @@ fn busy_dotlock_blocks_writers() {
         .entry_append_by_name("INBOX", vec![item("x")])
         .unwrap();
     assert!(!tmp.path().join("spool.lock").exists());
+}
+
+/// A dotlock that is a symbolic link to nothing is never created nor
+/// found: it counts as busy, and the timeout ends the wait.
+#[cfg(unix)]
+#[test]
+fn a_dangling_dotlock_link_ends_at_the_timeout() {
+    let tmp = tempdir().unwrap();
+    let mut client = client(&tmp);
+    client.lock.timeout_secs = Some(0);
+    fs::write(tmp.path().join("spool"), b"").unwrap();
+    let nowhere = tmp.path().join("nowhere");
+    std::os::unix::fs::symlink(&nowhere, tmp.path().join("spool.lock")).unwrap();
+
+    let (done, wait) = std::sync::mpsc::channel();
+
+    std::thread::spawn(move || {
+        let appended = client.entry_append_by_name("INBOX", vec![item("x")]);
+        let _ = done.send(appended);
+    });
+
+    let appended = wait.recv_timeout(Duration::from_secs(5));
+    let err = appended.expect("the lock still spins").unwrap_err();
+    assert!(matches!(
+        err,
+        MboxClientError::EntryAppend(MboxEntryAppendError::Lock(
+            MboxLockAcquireError::DotlockBusy(_)
+        ))
+    ));
+    assert_eq!(fs::read(tmp.path().join("spool")).unwrap(), b"");
+    drop(tmp);
 }
 
 #[cfg(unix)]

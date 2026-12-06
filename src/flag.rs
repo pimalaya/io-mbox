@@ -19,11 +19,9 @@
 //!
 //! Refs: <https://doc.dovecot.org/admin_manual/mailbox_formats/mbox/>
 
-use core::fmt;
+use core::{error::Error, fmt};
 
 use alloc::{collections::BTreeSet, string::String, vec::Vec};
-
-use thiserror::Error;
 
 use crate::header;
 
@@ -100,19 +98,31 @@ impl MboxKeyword {
 }
 
 /// Why a string is no [`MboxKeyword`].
-#[derive(Clone, Debug, Eq, PartialEq, Error)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum MboxKeywordError {
     /// The keyword is empty.
-    #[error("Mbox keyword is empty")]
     Empty,
     /// The keyword is longer than 255 bytes, its length given.
-    #[error("Mbox keyword of {0} bytes is longer than 255 bytes")]
     TooLong(usize),
     /// The keyword holds a whitespace, a comma or a control character,
     /// which an `X-Keywords` field would not give back.
-    #[error("Mbox keyword {0:?} holds a whitespace, a comma or a control character")]
     Unwritable(String),
 }
+
+impl fmt::Display for MboxKeywordError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Empty => f.write_str("Mbox keyword is empty"),
+            Self::TooLong(n) => write!(f, "Mbox keyword of {n} bytes is longer than 255 bytes"),
+            Self::Unwritable(keyword) => write!(
+                f,
+                "Mbox keyword {keyword:?} holds a whitespace, a comma or a control character"
+            ),
+        }
+    }
+}
+
+impl Error for MboxKeywordError {}
 
 /// The flag set of an mbox message.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]

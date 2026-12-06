@@ -4,9 +4,10 @@
 //! holding its children keeps its name. The Thunderbird summary of the
 //! source is removed, Thunderbird rebuilding one for the target.
 
+use core::{error::Error, fmt};
+
 use io_free::{fs::FsIo, io::Io};
 use log::debug;
-use thiserror::Error;
 
 use crate::{
     coroutine::{MboxFsError, file_meta, file_remove},
@@ -15,17 +16,39 @@ use crate::{
 };
 
 /// Failure causes of [`mbox_rename`].
-#[derive(Clone, Debug, Error)]
+#[derive(Clone, Debug)]
 pub enum MboxRenameError {
     /// The source does not exist.
-    #[error("Mbox rename failed: {0} not found")]
     NotFound(MboxFsPath),
     /// The target already exists.
-    #[error("Mbox rename failed: {0} already exists")]
     AlreadyExists(MboxFsPath),
     /// A filesystem request failed.
-    #[error(transparent)]
-    Fs(#[from] MboxFsError),
+    Fs(MboxFsError),
+}
+
+impl fmt::Display for MboxRenameError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotFound(path) => write!(f, "Mbox rename failed: {path} not found"),
+            Self::AlreadyExists(path) => write!(f, "Mbox rename failed: {path} already exists"),
+            Self::Fs(err) => fmt::Display::fmt(err, f),
+        }
+    }
+}
+
+impl Error for MboxRenameError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::NotFound(_) | Self::AlreadyExists(_) => None,
+            Self::Fs(err) => err.source(),
+        }
+    }
+}
+
+impl From<MboxFsError> for MboxRenameError {
+    fn from(err: MboxFsError) -> Self {
+        Self::Fs(err)
+    }
 }
 
 /// Renames the mbox file at `from` to `to`, refusing to overwrite another.

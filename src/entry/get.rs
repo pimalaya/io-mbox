@@ -18,11 +18,12 @@
 //! println!("{} bytes", message.contents.len());
 //! ```
 
+use core::{error::Error, fmt};
+
 use alloc::{string::String, vec::Vec};
 
 use io_free::{fs::FsFileReadRange, io::Io, vocab::Yields};
 use log::{debug, trace};
-use thiserror::Error;
 
 use crate::{
     coroutine::{MboxFsError, file_read},
@@ -34,14 +35,39 @@ use crate::{
 };
 
 /// Failure causes of [`mbox_entry_get`].
-#[derive(Clone, Debug, Error)]
+#[derive(Clone, Debug)]
 pub enum MboxEntryGetError {
     /// The file no longer holds the message where the entry says.
-    #[error("Mbox message get failed: message {0} moved, sync the index and retry")]
     Stale(String),
     /// A filesystem request failed.
-    #[error(transparent)]
-    Fs(#[from] MboxFsError),
+    Fs(MboxFsError),
+}
+
+impl fmt::Display for MboxEntryGetError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Stale(id) => write!(
+                f,
+                "Mbox message get failed: message {id} moved, sync the index and retry"
+            ),
+            Self::Fs(err) => fmt::Display::fmt(err, f),
+        }
+    }
+}
+
+impl Error for MboxEntryGetError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Stale(_) => None,
+            Self::Fs(err) => err.source(),
+        }
+    }
+}
+
+impl From<MboxFsError> for MboxEntryGetError {
+    fn from(err: MboxFsError) -> Self {
+        Self::Fs(err)
+    }
 }
 
 /// Options of [`mbox_entry_get`].

@@ -16,11 +16,12 @@
 //! println!("{} messages", output.index.messages().count());
 //! ```
 
+use core::{error::Error, fmt};
+
 use alloc::vec::Vec;
 
 use io_free::{fs::FsIo, io::Io};
 use log::{debug, trace};
-use thiserror::Error;
 
 use crate::{
     coroutine::{MboxFileMeta, MboxFsError, MboxNoTick, MboxReadTick, file_meta, file_read_tick},
@@ -38,19 +39,44 @@ pub(crate) const CHUNK_SIZE: usize = 64 * 1024;
 pub(crate) const SCAN_PASSES: u32 = 3;
 
 /// Failure causes of [`mbox_index_sync`].
-#[derive(Clone, Debug, Error)]
+#[derive(Clone, Debug)]
 pub enum MboxIndexSyncError {
     /// The file does not exist.
-    #[error("Mbox index sync failed: {0} not found")]
     NotFound(MboxFsPath),
     /// The part of the file already scanned kept changing during the scan
     /// (the file replaced or rewritten), each of the three passes a sync
     /// makes finding it changed once done: retry later.
-    #[error("Mbox index sync failed: {0} kept changing during the scan, retry later")]
     Changing(MboxFsPath),
     /// A filesystem request failed.
-    #[error(transparent)]
-    Fs(#[from] MboxFsError),
+    Fs(MboxFsError),
+}
+
+impl fmt::Display for MboxIndexSyncError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotFound(path) => write!(f, "Mbox index sync failed: {path} not found"),
+            Self::Changing(path) => write!(
+                f,
+                "Mbox index sync failed: {path} kept changing during the scan, retry later"
+            ),
+            Self::Fs(err) => fmt::Display::fmt(err, f),
+        }
+    }
+}
+
+impl Error for MboxIndexSyncError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::NotFound(_) | Self::Changing(_) => None,
+            Self::Fs(err) => err.source(),
+        }
+    }
+}
+
+impl From<MboxFsError> for MboxIndexSyncError {
+    fn from(err: MboxFsError) -> Self {
+        Self::Fs(err)
+    }
 }
 
 /// Options of [`mbox_index_sync`].

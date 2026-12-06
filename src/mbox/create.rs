@@ -1,5 +1,7 @@
 //! I/O-free coroutine creating an empty mbox file.
 
+use core::{error::Error, fmt};
+
 use alloc::{string::ToString, vec::Vec};
 
 use io_free::{
@@ -8,19 +10,40 @@ use io_free::{
     vocab::Yields,
 };
 use log::debug;
-use thiserror::Error;
 
 use crate::{coroutine::MboxFsError, path::MboxFsPath};
 
 /// Failure causes of [`mbox_create`].
-#[derive(Clone, Debug, Error)]
+#[derive(Clone, Debug)]
 pub enum MboxCreateError {
     /// A file already exists at the path.
-    #[error("Mbox create failed: {0} already exists")]
     AlreadyExists(MboxFsPath),
     /// A filesystem request failed.
-    #[error(transparent)]
-    Fs(#[from] MboxFsError),
+    Fs(MboxFsError),
+}
+
+impl fmt::Display for MboxCreateError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::AlreadyExists(path) => write!(f, "Mbox create failed: {path} already exists"),
+            Self::Fs(err) => fmt::Display::fmt(err, f),
+        }
+    }
+}
+
+impl Error for MboxCreateError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::AlreadyExists(_) => None,
+            Self::Fs(err) => err.source(),
+        }
+    }
+}
+
+impl From<MboxFsError> for MboxCreateError {
+    fn from(err: MboxFsError) -> Self {
+        Self::Fs(err)
+    }
 }
 
 /// Creates an empty mbox file at `path`, and its parent directories.

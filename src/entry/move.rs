@@ -7,13 +7,12 @@
 //! together: a crash between the steps leaves the messages in both files,
 //! never in neither.
 
-use core::time::Duration;
+use core::{error::Error, fmt, time::Duration};
 
 use alloc::{collections::BTreeMap, vec::Vec};
 
 use io_free::io::Io;
 use log::debug;
-use thiserror::Error;
 
 use crate::{
     coroutine::{MboxWallClock, MboxWriteIo},
@@ -30,14 +29,42 @@ use crate::{
 };
 
 /// Failure causes of [`mbox_entry_move`].
-#[derive(Clone, Debug, Error)]
+#[derive(Clone, Debug)]
 pub enum MboxEntryMoveError {
     /// The messages could not be copied.
-    #[error(transparent)]
-    Copy(#[from] MboxEntryCopyError),
+    Copy(MboxEntryCopyError),
     /// The messages could not be removed from the source.
-    #[error(transparent)]
-    Update(#[from] MboxEntryUpdateError),
+    Update(MboxEntryUpdateError),
+}
+
+impl fmt::Display for MboxEntryMoveError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Copy(err) => fmt::Display::fmt(err, f),
+            Self::Update(err) => fmt::Display::fmt(err, f),
+        }
+    }
+}
+
+impl Error for MboxEntryMoveError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Copy(err) => err.source(),
+            Self::Update(err) => err.source(),
+        }
+    }
+}
+
+impl From<MboxEntryCopyError> for MboxEntryMoveError {
+    fn from(err: MboxEntryCopyError) -> Self {
+        Self::Copy(err)
+    }
+}
+
+impl From<MboxEntryUpdateError> for MboxEntryMoveError {
+    fn from(err: MboxEntryUpdateError) -> Self {
+        Self::Update(err)
+    }
 }
 
 impl MboxEntryMoveError {

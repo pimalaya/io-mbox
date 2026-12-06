@@ -5,13 +5,12 @@
 //! a time so memory holds a single message. The copy keeps the flags and
 //! the `From_` line sender and date.
 
-use core::time::Duration;
+use core::{error::Error, fmt, time::Duration};
 
 use alloc::vec::Vec;
 
 use io_free::io::Io;
 use log::debug;
-use thiserror::Error;
 
 use crate::{
     coroutine::{MboxWallClock, MboxWriteIo},
@@ -27,14 +26,42 @@ use crate::{
 };
 
 /// Failure causes of [`mbox_entry_copy`].
-#[derive(Clone, Debug, Error)]
+#[derive(Clone, Debug)]
 pub enum MboxEntryCopyError {
     /// A message could not be read.
-    #[error(transparent)]
-    Get(#[from] MboxEntryGetError),
+    Get(MboxEntryGetError),
     /// A message could not be appended.
-    #[error(transparent)]
-    Append(#[from] MboxEntryAppendError),
+    Append(MboxEntryAppendError),
+}
+
+impl fmt::Display for MboxEntryCopyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Get(err) => fmt::Display::fmt(err, f),
+            Self::Append(err) => fmt::Display::fmt(err, f),
+        }
+    }
+}
+
+impl Error for MboxEntryCopyError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Get(err) => err.source(),
+            Self::Append(err) => err.source(),
+        }
+    }
+}
+
+impl From<MboxEntryGetError> for MboxEntryCopyError {
+    fn from(err: MboxEntryGetError) -> Self {
+        Self::Get(err)
+    }
+}
+
+impl From<MboxEntryAppendError> for MboxEntryCopyError {
+    fn from(err: MboxEntryAppendError) -> Self {
+        Self::Append(err)
+    }
 }
 
 impl MboxEntryCopyError {

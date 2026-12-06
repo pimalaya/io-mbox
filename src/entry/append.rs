@@ -30,13 +30,12 @@
 //! println!("appended {}", entries[0].id);
 //! ```
 
-use core::time::Duration;
+use core::{error::Error, fmt, time::Duration};
 
 use alloc::{string::String, vec::Vec};
 
 use io_free::io::Io;
 use log::{debug, trace};
-use thiserror::Error;
 
 use crate::{
     coroutine::{
@@ -59,31 +58,76 @@ use crate::{
 };
 
 /// Failure causes of [`mbox_entry_append`].
-#[derive(Clone, Debug, Error)]
+#[derive(Clone, Debug)]
 pub enum MboxEntryAppendError {
     /// The mbox does not exist.
-    #[error("Mbox message append failed: {0} not found")]
     NotFound(MboxFsPath),
     /// The file is not empty and does not open on a `From_` line.
-    #[error("Mbox message append failed: {0} is not an mbox, it does not open on a From_ line")]
     NotMbox(MboxFsPath),
     /// The message at this index would not read back as one message.
-    #[error("Mbox message append failed: message {0} would not read back as one message")]
     Unreadable(usize),
     /// Another program renamed, removed or replaced the mbox while it was
-    /// locked: the request that found it out wrote nothing, and the append
-    /// stopped there.
-    #[error("Mbox message append failed: {0} was replaced by another program while locked")]
+    /// locked, as only a `std` build tells: the request that found it out
+    /// wrote nothing, and the append stopped there.
     Replaced(MboxFsPath),
     /// The locks could not be taken.
-    #[error(transparent)]
-    Lock(#[from] MboxLockAcquireError),
+    Lock(MboxLockAcquireError),
     /// The locks could not be released.
-    #[error(transparent)]
-    Unlock(#[from] MboxLockReleaseError),
+    Unlock(MboxLockReleaseError),
     /// A filesystem request failed.
-    #[error(transparent)]
-    Fs(#[from] MboxFsError),
+    Fs(MboxFsError),
+}
+
+impl fmt::Display for MboxEntryAppendError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotFound(path) => write!(f, "Mbox message append failed: {path} not found"),
+            Self::NotMbox(path) => write!(
+                f,
+                "Mbox message append failed: {path} is not an mbox, it does not open on a From_ line"
+            ),
+            Self::Unreadable(i) => write!(
+                f,
+                "Mbox message append failed: message {i} would not read back as one message"
+            ),
+            Self::Replaced(path) => write!(
+                f,
+                "Mbox message append failed: {path} was replaced by another program while locked"
+            ),
+            Self::Lock(err) => fmt::Display::fmt(err, f),
+            Self::Unlock(err) => fmt::Display::fmt(err, f),
+            Self::Fs(err) => fmt::Display::fmt(err, f),
+        }
+    }
+}
+
+impl Error for MboxEntryAppendError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::NotFound(_) | Self::NotMbox(_) | Self::Unreadable(_) | Self::Replaced(_) => None,
+            Self::Lock(err) => err.source(),
+            Self::Unlock(err) => err.source(),
+            Self::Fs(err) => err.source(),
+        }
+    }
+}
+
+impl From<MboxLockAcquireError> for MboxEntryAppendError {
+    fn from(err: MboxLockAcquireError) -> Self {
+        Self::Lock(err)
+    }
+}
+
+impl From<MboxLockReleaseError> for MboxEntryAppendError {
+    fn from(err: MboxLockReleaseError) -> Self {
+        Self::Unlock(err)
+    }
+}
+
+impl From<MboxFsError> for MboxEntryAppendError {
+    fn from(err: MboxFsError) -> Self {
+        Self::Fs(err)
+    }
 }
 
 impl MboxEntryAppendError {

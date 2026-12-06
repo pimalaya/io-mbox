@@ -25,7 +25,7 @@
 #[cfg(test)]
 pub(crate) mod script;
 
-use core::{error::Error, future::Future, time::Duration};
+use core::{error::Error, fmt, future::Future, time::Duration};
 
 use alloc::vec::Vec;
 
@@ -39,7 +39,6 @@ use io_free::{
     vocab,
     vocab::Yields,
 };
-use thiserror::Error;
 
 use crate::{
     lock::{
@@ -83,14 +82,24 @@ vocab! {
 }
 
 /// A filesystem request failed on a path.
-#[derive(Clone, Debug, Error)]
-#[error("Mbox filesystem request on {path} failed")]
+#[derive(Clone, Debug)]
 pub struct MboxFsError {
     /// The path the request named.
     pub path: MboxFsPath,
     /// What the host answered.
-    #[source]
     pub source: FsError,
+}
+
+impl fmt::Display for MboxFsError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Mbox filesystem request on {} failed", self.path)
+    }
+}
+
+impl Error for MboxFsError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        Some(&self.source)
+    }
 }
 
 impl MboxFsError {
@@ -162,8 +171,10 @@ pub(crate) fn interrupted(err: &(dyn Error + 'static)) -> bool {
 ///
 /// pimalaya-stream's `FsHost` answers so a request on the path a file was
 /// held at, as [`FsError::Failed`] with an `io::Error` of kind
-/// `StaleNetworkFileHandle` (`ESTALE`), the request writing nothing. Only a
-/// std host can, so without the `std` feature nothing is.
+/// `StaleNetworkFileHandle` (`ESTALE`), the request writing nothing.
+/// io-free's `FsError` has no host-neutral variant for it, so only a build
+/// with the `std` feature tells it: without, the write still stops there,
+/// failing with the filesystem error itself.
 pub(crate) fn replaced(err: &FsError) -> bool {
     #[cfg(feature = "std")]
     if let FsError::Failed(err) = err {

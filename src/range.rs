@@ -4,14 +4,13 @@
 //! [`crate::entry::update`] copies the unchanged parts of an mbox to a
 //! temporary file and back with it.
 
-use core::mem;
+use core::{error::Error, fmt, mem};
 
 use io_free::{
     fs::{FsFileReadRange, FsFileWriteRange},
     io::Io,
     vocab::Yields,
 };
-use thiserror::Error;
 
 use crate::{
     coroutine::{MboxFsError, MboxNoTick, MboxReadTick, file_read_tick, file_write, replaced},
@@ -19,10 +18,9 @@ use crate::{
 };
 
 /// Failure causes of [`mbox_range_copy`].
-#[derive(Clone, Debug, Error)]
+#[derive(Clone, Debug)]
 pub enum MboxRangeCopyError {
     /// The source ended before the range did.
-    #[error("Mbox range copy failed: {path} ended at {offset}, before the range did")]
     ShortRead {
         /// The source file.
         path: MboxFsPath,
@@ -30,8 +28,34 @@ pub enum MboxRangeCopyError {
         offset: u64,
     },
     /// A filesystem request failed.
-    #[error(transparent)]
-    Fs(#[from] MboxFsError),
+    Fs(MboxFsError),
+}
+
+impl fmt::Display for MboxRangeCopyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ShortRead { path, offset } => write!(
+                f,
+                "Mbox range copy failed: {path} ended at {offset}, before the range did"
+            ),
+            Self::Fs(err) => fmt::Display::fmt(err, f),
+        }
+    }
+}
+
+impl Error for MboxRangeCopyError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::ShortRead { .. } => None,
+            Self::Fs(err) => err.source(),
+        }
+    }
+}
+
+impl From<MboxFsError> for MboxRangeCopyError {
+    fn from(err: MboxFsError) -> Self {
+        Self::Fs(err)
+    }
 }
 
 /// A byte range of a file.

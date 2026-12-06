@@ -12,15 +12,12 @@
 //!
 //! Refs: <https://web.archive.org/web/20160812091518/https://jdebp.eu./FGA/mail-mbox-formats.html>
 
-use core::{fmt, str::FromStr};
+use core::{error::Error, fmt, str::FromStr};
 
 use alloc::{string::String, vec::Vec};
 
-use thiserror::Error;
-
 /// Error returned when parsing an unknown [`MboxFormat`] name.
-#[derive(Clone, Debug, Eq, Error, PartialEq)]
-#[error("Unknown mbox format {0}, expected mboxo, mboxrd, mboxcl or mboxcl2")]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MboxFormatParseError(pub String);
 
 /// One of the four mbox variants.
@@ -39,6 +36,18 @@ pub enum MboxFormat {
     /// No quoting, a `Content-Length` header delimits the body.
     MboxCl2,
 }
+
+impl fmt::Display for MboxFormatParseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let format = &self.0;
+        write!(
+            f,
+            "Unknown mbox format {format}, expected mboxo, mboxrd, mboxcl or mboxcl2"
+        )
+    }
+}
+
+impl Error for MboxFormatParseError {}
 
 impl MboxFormat {
     /// Returns `true` when the variant carries a `Content-Length` header.

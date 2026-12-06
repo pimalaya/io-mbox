@@ -38,7 +38,7 @@ The client's listing SHALL leave out a file below the root that does not open on
 
 ### Requirement: A client trait pair
 
-The `client` feature SHALL offer the `MboxClient` and `MboxClientAsync` traits, every coroutine a method over one `run` method, their error and the vocabulary token, without `std`. The `std` feature SHALL offer `MboxClientStd`, answering each run with a fresh `FsHost`, `MboxLockHost` and `TimeHost`. Its own methods SHALL only add what the trait methods lack (mailbox names resolved through its store, options from its configuration, the wall clock read for the run) and SHALL be named after the trait operation they run, Target_Verb, with `_by_name` (`entry_get_by_id` and `mbox_list_readable` where they do more), `exec` running a coroutine from `&self` as `run` does.
+The `client` feature SHALL offer the `MboxClient` and `MboxClientAsync` traits, every coroutine a method over one `run` method, their error and the vocabulary token, without `std`. The `std` feature SHALL offer `MboxClientStd`, answering each run with a fresh `FsHost`, `MboxLockHost` and `TimeHost`. Its own methods SHALL only add what the trait methods lack (mailbox names resolved through its store, options from its configuration, the wall clock read for the run) and SHALL be named after the trait operation they run, Target_Verb, with `_by_name` (`entry_get_by_id` and `mbox_list_readable` where they do more), `mbox_resolve` giving the path a name resolves to and `exec` running a coroutine from `&self` as `run` does. `mbox_list_readable` SHALL read the first bytes of each listed file and the spool's metadata with std directly, outside the hosts, as a filter over the listing coroutine's result.
 
 ### Requirement: One writer per mbox per lock host
 
@@ -47,3 +47,13 @@ The `client` feature SHALL offer the `MboxClient` and `MboxClientAsync` traits, 
 ### Requirement: A root that is a file fails to list
 
 A listing whose root reads as missing SHALL stat it, and SHALL fail (`MboxListError::NotDir`) when something other than a directory is there; a missing root SHALL list empty.
+
+### Requirement: Each error says its own level
+
+Every error SHALL be written by hand, its `Display` saying its own level only and the error it wraps returned by `source()` alone. An error forwarding a coroutine's (a client error variant, a `Lock`, `Unlock`, `Sync`, `Copy` or `Fs` variant) SHALL forward both its message and its source. The client error's variants SHALL be named after the coroutine they carry, Target_Verb without the crate prefix (`MboxCreate`, `EntryAppend`, `LockAcquire`).
+
+#### Scenario: A rewrite failing during its copy back
+
+- GIVEN a rewrite whose copy back over the mbox fails on a filesystem request
+- WHEN its error is printed
+- THEN the message names the temporary file kept and the mbox, and the filesystem failure is its source, not part of its message

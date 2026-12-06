@@ -13,6 +13,8 @@
 //! new. A directory below the root is so listed under its own name, and a
 //! link back into the tree cannot make the walk loop.
 
+use core::{error::Error, fmt};
+
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use io_free::{
@@ -21,7 +23,6 @@ use io_free::{
     vocab::Yields,
 };
 use log::{debug, trace};
-use thiserror::Error;
 
 use crate::{
     coroutine::{MboxFsError, file_meta},
@@ -34,15 +35,37 @@ use crate::{
 const LCK: &str = ".lck";
 
 /// Failure causes of [`mbox_list`].
-#[derive(Clone, Debug, Error)]
+#[derive(Clone, Debug)]
 pub enum MboxListError {
     /// The root is not a directory: a file, such as an mbox given as the
     /// root by mistake.
-    #[error("Mbox list failed: root {0} is not a directory")]
     NotDir(MboxFsPath),
     /// A filesystem request failed.
-    #[error(transparent)]
-    Fs(#[from] MboxFsError),
+    Fs(MboxFsError),
+}
+
+impl fmt::Display for MboxListError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotDir(path) => write!(f, "Mbox list failed: root {path} is not a directory"),
+            Self::Fs(err) => fmt::Display::fmt(err, f),
+        }
+    }
+}
+
+impl Error for MboxListError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::NotDir(_) => None,
+            Self::Fs(err) => err.source(),
+        }
+    }
+}
+
+impl From<MboxFsError> for MboxListError {
+    fn from(err: MboxFsError) -> Self {
+        Self::Fs(err)
+    }
 }
 
 /// What a directory entry is, for the walk.

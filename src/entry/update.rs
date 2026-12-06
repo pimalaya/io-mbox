@@ -22,11 +22,10 @@
 //! error names it ([`MboxEntryUpdateError::TempLeft`] before the copy back
 //! wrote), and the host removes it, which the lock host's abort does not.
 //!
-//! Another program replacing the mbox behind the locks (a compaction that
-//! ignores them) stops the rewrite at the first request the host refuses
-//! for it, as pimalaya-stream's `FsHost` does: nothing more is written,
-//! the locks are released, and the error says the mbox was replaced
-//! ([`MboxEntryUpdateError::Replaced`]), the temporary file kept and named
+//! A host refusing a request because another program replaced the mbox
+//! behind the locks (pimalaya-stream's `FsHost` does) stops the rewrite:
+//! nothing more is written, the locks are released, and a `std` build
+//! fails as [`MboxEntryUpdateError::Replaced`], the temporary file kept
 //! exactly when the copy back wrote.
 //!
 //! A sync that resumes or reuses the index does not see a rewrite in
@@ -52,7 +51,7 @@
 //! println!("{} removed", output.removed);
 //! ```
 
-use core::{mem, time::Duration};
+use core::{error::Error, fmt, mem, time::Duration};
 
 use alloc::{
     boxed::Box,
@@ -67,7 +66,6 @@ use io_free::{
     io::Io,
 };
 use log::{debug, trace};
-use thiserror::Error;
 
 use crate::{
     coroutine::{
@@ -102,41 +100,31 @@ const TEMP_PREFIX: &str = ".io-mbox-";
 const TEMP_ATTEMPTS: u32 = 64;
 
 /// Failure causes of [`mbox_entry_update`].
-#[derive(Clone, Debug, Error)]
+#[derive(Clone, Debug)]
 pub enum MboxEntryUpdateError {
     /// The mbox does not exist.
-    #[error("Mbox message update failed: {0} not found")]
     NotFound(MboxFsPath),
     /// No message has this id.
-    #[error("Mbox message update failed: message {0} not found")]
     MessageNotFound(String),
     /// The file no longer holds the message where the index says.
-    #[error("Mbox message update failed: message {0} moved, rebuild the index and retry")]
     Stale(String),
     /// Another program renamed, removed or replaced the mbox while it was
-    /// locked: the request that found it out wrote nothing, and the rewrite
-    /// stopped there.
-    #[error("Mbox message update failed: {0} was replaced by another program while locked")]
+    /// locked, as only a `std` build tells: the request that found it out
+    /// wrote nothing, and the rewrite stopped there.
     Replaced(MboxFsPath),
     /// The locks could not be taken.
-    #[error(transparent)]
-    Lock(#[from] MboxLockAcquireError),
+    Lock(MboxLockAcquireError),
     /// The locks could not be released.
-    #[error(transparent)]
-    Unlock(#[from] MboxLockReleaseError),
+    Unlock(MboxLockReleaseError),
     /// The index could not be synced.
-    #[error(transparent)]
-    Sync(#[from] MboxIndexSyncError),
+    Sync(MboxIndexSyncError),
     /// A range could not be copied.
-    #[error(transparent)]
-    Copy(#[from] MboxRangeCopyError),
+    Copy(MboxRangeCopyError),
     /// A filesystem request failed.
-    #[error(transparent)]
-    Fs(#[from] MboxFsError),
+    Fs(MboxFsError),
     /// The rewrite failed while its temporary file was being copied back
     /// over the mbox: the file holds the only intact copy of the mbox from
     /// `offset` on, and is kept.
-    #[error("{source}, temporary file kept at {temp}: it holds {path} from offset {offset} on")]
     Interrupted {
         /// Why the rewrite failed.
         source: Box<MboxEntryUpdateError>,
@@ -151,13 +139,92 @@ pub enum MboxEntryUpdateError {
     /// mbox, which is intact: the rewrite asked nothing more, so its
     /// temporary file, a private copy of mail, is left for the host to
     /// remove.
-    #[error("{source}, temporary file {temp} left behind for the host to remove")]
     TempLeft {
         /// Why the rewrite stopped.
         source: Box<MboxEntryUpdateError>,
         /// The temporary file left behind.
         temp: MboxFsPath,
     },
+}
+
+impl fmt::Display for MboxEntryUpdateError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotFound(path) => write!(f, "Mbox message update failed: {path} not found"),
+            Self::MessageNotFound(id) => {
+                write!(f, "Mbox message update failed: message {id} not found")
+            }
+            Self::Stale(id) => write!(
+                f,
+                "Mbox message update failed: message {id} moved, rebuild the index and retry"
+            ),
+            Self::Replaced(path) => write!(
+                f,
+                "Mbox message update failed: {path} was replaced by another program while locked"
+            ),
+            Self::Lock(err) => fmt::Display::fmt(err, f),
+            Self::Unlock(err) => fmt::Display::fmt(err, f),
+            Self::Sync(err) => fmt::Display::fmt(err, f),
+            Self::Copy(err) => fmt::Display::fmt(err, f),
+            Self::Fs(err) => fmt::Display::fmt(err, f),
+            Self::Interrupted {
+                temp, path, offset, ..
+            } => write!(
+                f,
+                "Mbox message update failed during its copy back, temporary file kept at {temp}: it holds {path} from offset {offset} on"
+            ),
+            Self::TempLeft { temp, .. } => write!(
+                f,
+                "Mbox message update stopped, temporary file {temp} left behind for the host to remove"
+            ),
+        }
+    }
+}
+
+impl Error for MboxEntryUpdateError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::NotFound(_) | Self::MessageNotFound(_) | Self::Stale(_) | Self::Replaced(_) => {
+                None
+            }
+            Self::Lock(err) => err.source(),
+            Self::Unlock(err) => err.source(),
+            Self::Sync(err) => err.source(),
+            Self::Copy(err) => err.source(),
+            Self::Fs(err) => err.source(),
+            Self::Interrupted { source, .. } | Self::TempLeft { source, .. } => Some(&**source),
+        }
+    }
+}
+
+impl From<MboxLockAcquireError> for MboxEntryUpdateError {
+    fn from(err: MboxLockAcquireError) -> Self {
+        Self::Lock(err)
+    }
+}
+
+impl From<MboxLockReleaseError> for MboxEntryUpdateError {
+    fn from(err: MboxLockReleaseError) -> Self {
+        Self::Unlock(err)
+    }
+}
+
+impl From<MboxIndexSyncError> for MboxEntryUpdateError {
+    fn from(err: MboxIndexSyncError) -> Self {
+        Self::Sync(err)
+    }
+}
+
+impl From<MboxRangeCopyError> for MboxEntryUpdateError {
+    fn from(err: MboxRangeCopyError) -> Self {
+        Self::Copy(err)
+    }
+}
+
+impl From<MboxFsError> for MboxEntryUpdateError {
+    fn from(err: MboxFsError) -> Self {
+        Self::Fs(err)
+    }
 }
 
 impl MboxEntryUpdateError {

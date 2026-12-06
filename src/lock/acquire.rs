@@ -1,10 +1,9 @@
 //! I/O-free coroutine taking the dotlock and the fcntl lock of an mbox.
 
-use core::time::Duration;
+use core::{error::Error, fmt, time::Duration};
 
 use io_free::{fs::FsError, io::Io, time::TimeInterrupted};
 use log::{debug, trace};
-use thiserror::Error;
 
 use crate::{
     coroutine::{MboxFsError, MboxWallClock, MboxWriteIo, file_meta, file_remove, interrupted},
@@ -16,26 +15,56 @@ use crate::{
 };
 
 /// Failure causes of [`mbox_lock_acquire`].
-#[derive(Clone, Debug, Error)]
+#[derive(Clone, Debug)]
 pub enum MboxLockAcquireError {
     /// Another process kept the dotlock past the timeout.
-    #[error("Mbox lock failed: {0} is held by another process")]
     DotlockBusy(MboxFsPath),
     /// Another process kept the fcntl lock past the timeout.
-    #[error("Mbox lock failed: {0} is locked by another process")]
     FcntlBusy(MboxFsPath),
     /// The dotlock could not be created for lack of permission, as in a
     /// spool directory the user cannot write to.
-    #[error(
-        "Cannot create dotlock {0}: permission denied, skip dotlocking to rely on fcntl locks alone"
-    )]
     DotlockDenied(MboxFsPath),
     /// The host interrupted the wait between two attempts.
-    #[error("Mbox lock failed: the wait for a busy lock was interrupted")]
-    Interrupted(#[source] TimeInterrupted),
+    Interrupted(TimeInterrupted),
     /// A filesystem or lock request failed.
-    #[error(transparent)]
-    Fs(#[from] MboxFsError),
+    Fs(MboxFsError),
+}
+
+impl fmt::Display for MboxLockAcquireError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::DotlockBusy(path) => {
+                write!(f, "Mbox lock failed: {path} is held by another process")
+            }
+            Self::FcntlBusy(path) => {
+                write!(f, "Mbox lock failed: {path} is locked by another process")
+            }
+            Self::DotlockDenied(path) => write!(
+                f,
+                "Cannot create dotlock {path}: permission denied, skip dotlocking to rely on fcntl locks alone"
+            ),
+            Self::Interrupted(_) => {
+                f.write_str("Mbox lock failed: the wait for a busy lock was interrupted")
+            }
+            Self::Fs(err) => fmt::Display::fmt(err, f),
+        }
+    }
+}
+
+impl Error for MboxLockAcquireError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::DotlockBusy(_) | Self::FcntlBusy(_) | Self::DotlockDenied(_) => None,
+            Self::Interrupted(err) => Some(err),
+            Self::Fs(err) => err.source(),
+        }
+    }
+}
+
+impl From<MboxFsError> for MboxLockAcquireError {
+    fn from(err: MboxFsError) -> Self {
+        Self::Fs(err)
+    }
 }
 
 /// How many attempts a busy lock gets within the timeout of `opts`, one at
@@ -102,6 +131,10 @@ pub(crate) async fn lock_acquire<V: MboxWriteIo>(
 }
 
 /// Takes the dotlock of `lock`, breaking a stale one.
+///
+/// A dotlock the create finds taken yet no stat finds (gone since, or a
+/// symbolic link to nothing) counts as a busy attempt, so the timeout
+/// still ends the wait.
 async fn dotlock<V: MboxWriteIo>(
     io: Io<V>,
     lock: &mut MboxLock,
@@ -130,17 +163,15 @@ async fn dotlock<V: MboxWriteIo>(
             Err(err) => return Err(MboxFsError::new(&dotlock, err).into()),
         }
 
-        let Some(meta) = file_meta(io, &dotlock).await? else {
-            continue;
-        };
+        if let Some(meta) = file_meta(io, &dotlock).await? {
+            let now = clock.now(io).await.as_secs() as i64;
 
-        let now = clock.now(io).await.as_secs() as i64;
-
-        if now - meta.mtime_secs > stale {
-            debug!("break stale dotlock");
-            trace!("path: {dotlock}");
-            file_remove(io, &dotlock).await?;
-            continue;
+            if now - meta.mtime_secs > stale {
+                debug!("break stale dotlock");
+                trace!("path: {dotlock}");
+                file_remove(io, &dotlock).await?;
+                continue;
+            }
         }
 
         attempts += 1;
@@ -284,6 +315,7 @@ mod tests {
             (Ask::Sleep(RETRY), Reply::Done),
             dotlock_create(false),
             (Ask::meta("inbox.lock"), Reply::not_found()),
+            (Ask::Sleep(RETRY), Reply::Done),
             dotlock_create(false),
             dotlock_meta(1000),
             now(990),
@@ -348,6 +380,40 @@ mod tests {
             ..Default::default()
         };
         let steps = [dotlock_create(false), dotlock_meta(0), now(0)];
+        let err = lock(opts, 0, &steps).unwrap_err();
+        assert!(matches!(err, MboxLockAcquireError::DotlockBusy(_)));
+    }
+
+    /// A dotlock the create refuses yet the stat cannot find (a symbolic
+    /// link to nothing) counts as an attempt and waits, so the timeout
+    /// ends it instead of a loop spinning for ever.
+    #[test]
+    fn a_dotlock_that_cannot_be_found_counts_as_an_attempt() {
+        let opts = MboxLockOptions {
+            timeout_secs: Some(0),
+            ..Default::default()
+        };
+        let steps = [
+            dotlock_create(false),
+            (Ask::meta("inbox.lock"), Reply::not_found()),
+        ];
+        let err = lock(opts, 0, &steps).unwrap_err();
+        assert!(matches!(err, MboxLockAcquireError::DotlockBusy(_)));
+
+        let opts = MboxLockOptions {
+            timeout_secs: Some(1),
+            ..Default::default()
+        };
+        let mut steps = Vec::new();
+
+        for _ in 0..max_attempts(&opts) - 1 {
+            steps.push(dotlock_create(false));
+            steps.push((Ask::meta("inbox.lock"), Reply::not_found()));
+            steps.push((Ask::Sleep(RETRY), Reply::Done));
+        }
+
+        steps.push(dotlock_create(false));
+        steps.push((Ask::meta("inbox.lock"), Reply::not_found()));
         let err = lock(opts, 0, &steps).unwrap_err();
         assert!(matches!(err, MboxLockAcquireError::DotlockBusy(_)));
     }

@@ -10,13 +10,19 @@ How the crate changes an mbox file.
 
 ### Requirement: Every write is locked
 
-Appending, rewriting and deleting SHALL first check the file exists, then take the dotlock (`<file>.lock`, created exclusively), then an exclusive fcntl lock on the file, retrying a busy lock every 100 ms up to a timeout (10 s by default, one too large to count in milliseconds waiting as long as one that can), and SHALL release both in reverse order whatever the outcome. A dotlock older than the stale age (300 s by default, one too large to count in signed seconds taken as the largest that can, never as a negative age) SHALL be broken. Each lock MAY be skipped by option. A lock that cannot be taken SHALL fail the write. A rewrite SHALL refresh its dotlock every 256 reads, 16 MiB at the default read size, so a rewrite longer than the stale age keeps it.
+Appending, rewriting and deleting SHALL first check the file exists, then take the dotlock (`<file>.lock`, created exclusively), then an exclusive fcntl lock on the file, retrying a busy lock every 100 ms up to a timeout (10 s by default, one too large to count in milliseconds waiting as long as one that can), and SHALL release both in reverse order whatever the outcome. A dotlock older than the stale age (300 s by default, one too large to count in signed seconds taken as the largest that can, never as a negative age) SHALL be broken. A dotlock the exclusive create finds taken but no stat finds (removed since, or a symbolic link to nothing) SHALL count as a busy attempt and wait as one, so the timeout ends the wait. Each lock MAY be skipped by option. A lock that cannot be taken SHALL fail the write. A rewrite SHALL refresh its dotlock every 256 reads, 16 MiB at the default read size, so a rewrite longer than the stale age keeps it.
 
 #### Scenario: A stale age meant as never
 
 - GIVEN another writer's fresh dotlock, and a stale age of `u64::MAX` seconds
 - WHEN an append waits for the dotlock up to a zero timeout
 - THEN it fails as the dotlock busy, and the dotlock stays
+
+#### Scenario: A dotlock that is a link to nothing
+
+- GIVEN `<file>.lock` a symbolic link to a missing file
+- WHEN an append waits for the dotlock up to a zero timeout
+- THEN it fails as the dotlock busy at the timeout, without spinning
 
 ### Requirement: Appends pad and quote
 
@@ -63,6 +69,8 @@ The host SHALL report a symbolic link to a directory as such in a directory read
 ### Requirement: A write never reaches a file its locks do not cover
 
 A write SHALL stop at the first request the host refuses because the mbox's path no longer leads to the file it locked (pimalaya-stream's `FsHost` answers `FsError::Failed` of kind `io::ErrorKind::StaleNetworkFileHandle`, the request writing nothing), write nothing more, release its locks, and fail as the mbox replaced (`MboxEntryAppendError::Replaced`, `MboxEntryUpdateError::Replaced`). A rewrite SHALL keep and name its temporary file exactly when the copy back wrote to the mbox, a write refused so counting as no write.
+
+Telling that refusal apart is std-only: io-free's `FsError` has no host-neutral variant for it, and the `io::Error` kind is readable only in a build with the `std` feature. A build without it (an io-free host on `client` alone) still stops at the refused request, writes nothing more and releases its locks, the host refusing the write being what keeps the file untouched, but fails with the filesystem error itself, and a rewrite whose copy back was refused at its first write keeps and names its temporary file as if that write had landed.
 
 #### Scenario: A compaction during a locked rewrite
 
