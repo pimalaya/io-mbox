@@ -10,11 +10,17 @@ How the crate changes an mbox file.
 
 ### Requirement: Every write is locked
 
-Appending, rewriting and deleting SHALL first check the file exists, then take the dotlock (`<file>.lock`, created exclusively), then an exclusive fcntl lock on the file, retrying a busy lock every 100 ms up to a timeout (10 s by default, one too large to count in milliseconds waiting as long as one that can), and SHALL release both in reverse order whatever the outcome. A dotlock older than the stale age (300 s by default) SHALL be broken. Each lock MAY be skipped by option. A lock that cannot be taken SHALL fail the write. A rewrite SHALL refresh its dotlock every 256 reads, 16 MiB at the default read size, so a rewrite longer than the stale age keeps it.
+Appending, rewriting and deleting SHALL first check the file exists, then take the dotlock (`<file>.lock`, created exclusively), then an exclusive fcntl lock on the file, retrying a busy lock every 100 ms up to a timeout (10 s by default, one too large to count in milliseconds waiting as long as one that can), and SHALL release both in reverse order whatever the outcome. A dotlock older than the stale age (300 s by default, one too large to count in signed seconds taken as the largest that can, never as a negative age) SHALL be broken. Each lock MAY be skipped by option. A lock that cannot be taken SHALL fail the write. A rewrite SHALL refresh its dotlock every 256 reads, 16 MiB at the default read size, so a rewrite longer than the stale age keeps it.
+
+#### Scenario: A stale age meant as never
+
+- GIVEN another writer's fresh dotlock, and a stale age of `u64::MAX` seconds
+- WHEN an append waits for the dotlock up to a zero timeout
+- THEN it fails as the dotlock busy, and the dotlock stays
 
 ### Requirement: Appends pad and quote
 
-An append to a non-empty file that does not open on a `From_` line, leading blank lines aside, SHALL be refused before any write, so a text file or a binary is never appended to. An append SHALL store each message with LF line endings, converting CRLF ones, since a reader that meets a CRLF `From_` line takes it for body text. It SHALL pad the file so the previous message ends with a blank line, then write each message as a `From_` line (the given sender, else the `Return-Path` or `From` address, else `MAILER-DAEMON`, and the given or current date), its header with the flag fields replaced (and `Content-Length` for the mboxcl variants), its quoted body ended by a newline, and a blank separator line, in one positioned write followed by a sync. Before the write, the batch SHALL be scanned back with the scanner options given, and the append SHALL fail, nothing written, unless each message reads back as exactly one entry opening on its own `From_` line.
+An append to a non-empty file that does not open on a `From_` line, leading blank lines aside, SHALL be refused before any write, so a text file or a binary is never appended to. An append SHALL store each message with LF line endings, converting CRLF ones, since a reader that meets a CRLF `From_` line takes it for body text. It SHALL pad the file so the previous message ends with a blank line, then write each message as a `From_` line (the given sender, else the `Return-Path` or `From` address, else `MAILER-DAEMON`, and the given date, else the wall clock the append was given), its header with the flag fields replaced (and `Content-Length` for the mboxcl variants), its quoted body ended by a newline, and a blank separator line, in one positioned write followed by a sync. Before the write, the batch SHALL be scanned back with the scanner options given, and the append SHALL fail, nothing written, unless each message reads back as exactly one entry opening on its own `From_` line.
 
 ### Requirement: Rewrites stay in place
 
@@ -46,10 +52,26 @@ A mailbox name SHALL resolve to a path only when it has one segment at least, no
 
 ### Requirement: A listing walks each directory once
 
-The driver SHALL report a symbolic link to a directory as such in a directory read, a link to a file counting as a file, and SHALL give the canonical path of a directory when asked. The listing SHALL track the canonical path of every directory it reaches, read the directories below the root first, then follow a link to a directory only when it leads to one not reached yet. A directory is so listed under its own name rather than a link's, and a link back into the tree is not followed.
+The host SHALL report a symbolic link to a directory as such in a directory read, a link to a file counting as a file, and SHALL give the canonical path of a directory when asked. The listing SHALL track the canonical path of every directory it reaches, read the directories below the root first, then follow a link to a directory only when it leads to one not reached yet. A directory is so listed under its own name rather than a link's, and a link back into the tree is not followed.
 
 #### Scenario: A link back to the root
 
 - GIVEN a root holding a mailbox and, in a subdirectory, a link to the root itself
 - WHEN the mailboxes are listed
 - THEN the mailbox is listed once, under its own name
+
+### Requirement: A write never reaches a file its locks do not cover
+
+A write SHALL stop at the first request the host refuses because the mbox's path no longer leads to the file it locked (pimalaya-stream's `FsHost` answers `FsError::Failed` of kind `io::ErrorKind::StaleNetworkFileHandle`, the request writing nothing), write nothing more, release its locks, and fail as the mbox replaced (`MboxEntryAppendError::Replaced`, `MboxEntryUpdateError::Replaced`). A rewrite SHALL keep and name its temporary file exactly when the copy back wrote to the mbox, a write refused so counting as no write.
+
+#### Scenario: A compaction during a locked rewrite
+
+- GIVEN a rewrite holding both locks, and another program, ignoring them, renaming a new file over the mbox after the rewrite created its temporary file
+- WHEN the rewrite reads the mbox again
+- THEN it fails as the mbox replaced, its temporary file removed, its locks released, and the new file stays whole
+
+#### Scenario: A compaction half way through the copy back
+
+- GIVEN a rewrite whose copy back wrote its first chunk, and another program renaming a new file over the mbox
+- WHEN the copy back writes its next chunk
+- THEN the write is refused, the rewrite fails with `Interrupted` naming its temporary file, its source the mbox replaced, and the new file stays whole

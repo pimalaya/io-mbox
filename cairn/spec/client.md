@@ -4,29 +4,29 @@ capability: client
 status: current
 ---
 
-# Std client
+# Client
 
-How the std driver answers the coroutines.
+How the client traits, the std client and its lock host answer the coroutines.
 
 ### Requirement: fcntl locks conflict with MTAs
 
-On Linux the fcntl lock SHALL be an open file description lock (`F_OFD_SETLK`), which conflicts with the classic POSIX locks MTAs take, and a classic `F_SETLK` on other Unix systems. On Windows it SHALL be a no-op.
+On Linux the fcntl lock SHALL be an open file description lock (`F_OFD_SETLK`), which conflicts with the classic POSIX locks MTAs take, and a classic `F_SETLK` on other Unix systems. On Windows it SHALL be a no-op. The lock host SHALL take it on the descriptor `FsHost::hold` gives, so every request on the locked mbox goes through that descriptor, a request whose path no longer leads to it refused rather than sent to another file, and SHALL release it by closing that descriptor.
 
 ### Requirement: A failed run cleans up but keeps recoverable data
 
-When a run fails, the client SHALL remove the dotlocks it created and close the files it opened. It SHALL remove a temporary file it created unless the mbox was written since: the file then holds the only intact copy of the mbox tail, and SHALL be kept and named in the error, with the mbox and the offset its first byte belongs at. An append whose write fails SHALL truncate the file back to its previous size.
+When a write fails, the coroutine SHALL release its locks, and SHALL remove the temporary file it created unless the copy back wrote to the mbox since: the file then holds the only intact copy of the mbox tail, and SHALL be kept and named in the error (`MboxEntryUpdateError::Interrupted`), with the mbox and the offset its first byte belongs at. When a run fails, the std client SHALL remove the dotlocks it created that are still its own and close the files it locked. An append whose write fails SHALL leave the file at its previous size, which the host restores.
 
 ### Requirement: The temporary file of a rewrite is private and beside the mbox
 
-The temporary file of a rewrite SHALL be created in the configured directory when there is one, else in the directory of the mbox, hidden, so it shares its filesystem, and else in the system temporary directory when the directory of the mbox cannot be written to. On Unix it SHALL be readable and writable by its owner alone.
+The temporary file of a rewrite SHALL be created, new and readable and writable by its owner alone where the platform has such permissions, in the configured directory when there is one, else in the directory of the mbox, hidden, so it shares its filesystem, and else in the fallback directory when the directory of the mbox refuses it; the std client SHALL give the system temporary directory as the fallback. It SHALL be named after the wall clock the rewrite was given and a counter, the next name tried while one is taken.
 
 ### Requirement: A dotlock is only touched while it is this run's
 
-A dotlock SHALL hold the pid of the process. The client SHALL refresh, release or clean up a dotlock only while the file still is the one this run created, by its inode and the pid it holds. A dotlock another writer replaced SHALL be left in place, and releasing a dotlock already gone SHALL succeed.
+A dotlock SHALL hold the pid of the process. The lock host SHALL refresh, release or clean up a dotlock only while the file still is the one it created, by its inode and the pid it holds. A dotlock another writer replaced SHALL be left in place, and releasing a dotlock already gone SHALL succeed.
 
 ### Requirement: A denied dotlock names the option
 
-Failing to create a dotlock for lack of permission, as in a spool directory the user cannot write to, SHALL fail with an error telling to skip dotlocking.
+Failing to create a dotlock for lack of permission, as in a spool directory the user cannot write to, SHALL fail the acquire with an error telling to skip dotlocking (`MboxLockAcquireError::DotlockDenied`), which the client error SHALL give through `dotlock_denied`.
 
 ### Requirement: A busy lock is told apart
 
@@ -35,3 +35,15 @@ The client error SHALL tell a lock another process held past the timeout, whiche
 ### Requirement: Listing leaves out files that are no mbox
 
 The client's listing SHALL leave out a file below the root that does not open on a `From_` line, leading blank lines aside, as mutt refuses such a file. An empty file, a file it cannot read and the spool SHALL stay listed, but a spool that is a directory SHALL be left out.
+
+### Requirement: A client trait pair
+
+The `client` feature SHALL offer the `MboxClient` and `MboxClientAsync` traits, every coroutine a method over one `run` method, their error and the vocabulary token, without `std`. The `std` feature SHALL offer `MboxClientStd`, answering each run with a fresh `FsHost`, `MboxLockHost` and `TimeHost`. Its own methods SHALL only add what the trait methods lack (mailbox names resolved through its store, options from its configuration, the wall clock read for the run) and SHALL be named after the trait operation they run, Target_Verb, with `_by_name` (`entry_get_by_id` and `mbox_list_readable` where they do more), `exec` running a coroutine from `&self` as `run` does.
+
+### Requirement: One writer per mbox per lock host
+
+`MboxLockHost` SHALL answer busy an fcntl lock of a file it locked already, by its path or, on Unix, by another path to the same file, leaving the first lock held, so two coroutines on one host never share a lock that the first unlock would drop. Its `abort` SHALL clean up every lock it holds, whichever coroutine took it.
+
+### Requirement: A root that is a file fails to list
+
+A listing whose root reads as missing SHALL stat it, and SHALL fail (`MboxListError::NotDir`) when something other than a directory is there; a missing root SHALL list empty.
