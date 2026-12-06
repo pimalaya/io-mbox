@@ -4,20 +4,23 @@
 //! [`crate::entry::update`] copies the unchanged parts of an mbox to a
 //! temporary file and back with it.
 
-use core::fmt;
+use core::mem;
 
-use alloc::vec::Vec;
-
+use io_free::{
+    fs::{FsFileReadRange, FsFileWriteRange},
+    io::Io,
+    vocab::Yields,
+};
 use thiserror::Error;
 
-use crate::{coroutine::*, path::MboxFsPath};
+use crate::{
+    coroutine::{MboxFsError, MboxNoTick, MboxReadTick, file_read_tick, file_write, replaced},
+    path::MboxFsPath,
+};
 
-/// Failure causes of a [`MboxRangeCopy`] step.
+/// Failure causes of [`mbox_range_copy`].
 #[derive(Clone, Debug, Error)]
 pub enum MboxRangeCopyError {
-    /// A reply arrived that does not match the awaited step.
-    #[error("Mbox range copy failed: unexpected arg {0:?}")]
-    UnexpectedArg(Option<MboxReply>),
     /// The source ended before the range did.
     #[error("Mbox range copy failed: {path} ended at {offset}, before the range did")]
     ShortRead {
@@ -26,6 +29,9 @@ pub enum MboxRangeCopyError {
         /// Where it ended.
         offset: u64,
     },
+    /// A filesystem request failed.
+    #[error(transparent)]
+    Fs(#[from] MboxFsError),
 }
 
 /// A byte range of a file.
@@ -37,108 +43,80 @@ pub struct MboxRange {
     pub offset: u64,
 }
 
-/// Copies `len` bytes from one file range to another.
-#[derive(Debug)]
-pub struct MboxRangeCopy {
-    src: MboxRange,
-    dst: MboxRange,
-    remaining: u64,
+/// Copies `len` bytes from the range `src` to the range `dst`, reading
+/// `chunk_size` bytes at a time.
+pub async fn mbox_range_copy<V>(
+    io: Io<V>,
+    src: &MboxRange,
+    dst: &MboxRange,
+    len: u64,
     chunk_size: usize,
-    state: State,
+) -> Result<(), MboxRangeCopyError>
+where
+    V: Yields<FsFileReadRange> + Yields<FsFileWriteRange>,
+{
+    let mut written = false;
+    range_copy(io, &mut MboxNoTick, src, dst, len, chunk_size, &mut written).await
 }
 
-impl MboxRangeCopy {
-    /// Builds a coroutine copying `len` bytes from `src` to `dst`, reading
-    /// `chunk_size` bytes at a time.
-    pub fn new(src: MboxRange, dst: MboxRange, len: u64, chunk_size: usize) -> Self {
-        Self {
-            src,
-            dst,
-            remaining: len,
-            chunk_size: chunk_size.max(1),
-            state: State::Read,
-        }
-    }
+/// Copies `len` bytes from `src` to `dst`, ticking after each read and
+/// setting `written` before each write to `dst`, which may write part of
+/// its bytes; a write the host refused as the file replaced wrote nothing,
+/// and leaves `written` as it was.
+pub(crate) async fn range_copy<V, T>(
+    io: Io<V>,
+    tick: &mut T,
+    src: &MboxRange,
+    dst: &MboxRange,
+    len: u64,
+    chunk_size: usize,
+    written: &mut bool,
+) -> Result<(), MboxRangeCopyError>
+where
+    V: Yields<FsFileReadRange> + Yields<FsFileWriteRange>,
+    T: MboxReadTick<V>,
+{
+    let chunk_size = chunk_size.max(1) as u64;
+    let (mut from, mut to, mut remaining) = (src.offset, dst.offset, len);
 
-    fn read(&mut self) -> MboxCoroutineState<MboxYield, <Self as MboxCoroutine>::Return> {
-        if self.remaining == 0 {
-            self.state = State::Done;
-            return MboxCoroutineState::Complete(Ok(()));
-        }
+    while remaining > 0 {
+        let ask = chunk_size.min(remaining) as usize;
+        let mut bytes = file_read_tick(io, tick, &src.path, from, ask).await?;
 
-        self.state = State::Write;
-        MboxCoroutineState::Yielded(MboxYield::WantsFileRead {
-            path: self.src.path.clone(),
-            offset: self.src.offset,
-            len: (self.chunk_size as u64).min(self.remaining) as usize,
-        })
-    }
-
-    fn write(
-        &mut self,
-        bytes: Vec<u8>,
-    ) -> MboxCoroutineState<MboxYield, <Self as MboxCoroutine>::Return> {
         if bytes.is_empty() {
-            let err = MboxRangeCopyError::ShortRead {
-                path: self.src.path.clone(),
-                offset: self.src.offset,
-            };
-            return MboxCoroutineState::Complete(Err(err));
+            let path = src.path.clone();
+            return Err(MboxRangeCopyError::ShortRead { path, offset: from });
         }
 
-        let len = (bytes.len() as u64).min(self.remaining);
-        let mut bytes = bytes;
-        bytes.truncate(len as usize);
+        let n = (bytes.len() as u64).min(remaining);
+        bytes.truncate(n as usize);
+        let wrote = mem::replace(written, true);
 
-        let offset = self.dst.offset;
-        self.src.offset += len;
-        self.dst.offset += len;
-        self.remaining -= len;
-        self.state = State::Read;
+        if let Err(err) = file_write(io, &dst.path, to, bytes).await {
+            if replaced(&err.source) {
+                *written = wrote;
+            }
 
-        MboxCoroutineState::Yielded(MboxYield::WantsFileWrite {
-            path: self.dst.path.clone(),
-            offset,
-            bytes,
-        })
-    }
-}
-
-impl MboxCoroutine for MboxRangeCopy {
-    type Yield = MboxYield;
-    type Return = Result<(), MboxRangeCopyError>;
-
-    fn resume(&mut self, arg: Option<MboxReply>) -> MboxCoroutineState<Self::Yield, Self::Return> {
-        match (&self.state, arg) {
-            (State::Read, None | Some(MboxReply::FileWrite)) => self.read(),
-            (State::Write, Some(MboxReply::FileRead(bytes))) => self.write(bytes),
-            (_, arg) => MboxCoroutineState::Complete(Err(MboxRangeCopyError::UnexpectedArg(arg))),
+            return Err(err.into());
         }
-    }
-}
 
-#[derive(Debug)]
-enum State {
-    Read,
-    Write,
-    Done,
-}
-
-impl fmt::Display for State {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Read => f.write_str("read chunk"),
-            Self::Write => f.write_str("write chunk"),
-            Self::Done => f.write_str("done"),
-        }
+        from += n;
+        to += n;
+        remaining -= n;
     }
+
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use alloc::vec::Vec;
 
-    use crate::{coroutine::*, path::MboxFsPath, range::*};
+    use crate::{
+        coroutine::script::{Ask, IO, Reply, host},
+        path::MboxFsPath,
+        range::*,
+    };
 
     fn range(path: &str, offset: u64) -> MboxRange {
         MboxRange {
@@ -151,48 +129,38 @@ mod tests {
     fn copies_in_chunks() {
         let src = b"0123456789";
         let mut dst = Vec::new();
-        let mut cor = MboxRangeCopy::new(range("src", 2), range("dst", 0), 7, 3);
-        let mut arg = None;
-        loop {
-            match cor.resume(arg.take()) {
-                MboxCoroutineState::Complete(result) => break result.unwrap(),
-                MboxCoroutineState::Yielded(MboxYield::WantsFileRead { offset, len, .. }) => {
-                    let start = offset as usize;
-                    arg = Some(MboxReply::FileRead(
-                        src[start..(start + len + 1).min(10)].to_vec(),
-                    ));
-                }
-                MboxCoroutineState::Yielded(MboxYield::WantsFileWrite {
-                    offset, bytes, ..
-                }) => {
-                    assert_eq!(offset as usize, dst.len());
-                    dst.extend(bytes);
-                    arg = Some(MboxReply::FileWrite);
-                }
-                state => panic!("unexpected {state:?}"),
+        let (from, to) = (range("src", 2), range("dst", 0));
+        let copy = mbox_range_copy(IO, &from, &to, 7, 3);
+        host(copy, |ask| match ask {
+            Ask::ReadRange { offset, len, .. } => {
+                let start = offset as usize;
+                Reply::Bytes(src[start..(start + len + 1).min(10)].to_vec())
             }
-        }
+            Ask::WriteRange { offset, bytes, .. } => {
+                assert_eq!(offset as usize, dst.len());
+                dst.extend(bytes);
+                Reply::Done
+            }
+            ask => panic!("unexpected {ask:?}"),
+        })
+        .unwrap();
         assert_eq!(dst, b"2345678");
     }
 
     #[test]
     fn short_reads_and_bad_replies_fail() {
-        let mut cor = MboxRangeCopy::new(range("src", 0), range("dst", 0), 4, 3);
-        cor.resume(None);
-        let state = cor.resume(Some(MboxReply::FileRead(Vec::new())));
-        assert!(matches!(
-            state,
-            MboxCoroutineState::Complete(Err(MboxRangeCopyError::ShortRead { .. }))
-        ));
+        let (src, dst) = (range("src", 0), range("dst", 0));
+        let copy = mbox_range_copy(IO, &src, &dst, 4, 3);
+        let result = host(copy, |_| Reply::Bytes(Vec::new()));
+        assert!(matches!(result, Err(MboxRangeCopyError::ShortRead { .. })));
 
-        let mut cor = MboxRangeCopy::new(range("src", 0), range("dst", 0), 0, 3);
-        assert!(matches!(
-            cor.resume(None),
-            MboxCoroutineState::Complete(Ok(()))
-        ));
-        assert!(matches!(
-            cor.resume(None),
-            MboxCoroutineState::Complete(Err(MboxRangeCopyError::UnexpectedArg(None)))
-        ));
+        let (src, dst) = (range("src", 0), range("dst", 0));
+        let copy = mbox_range_copy(IO, &src, &dst, 0, 3);
+        host(copy, |ask| panic!("unexpected {ask:?}")).unwrap();
+
+        let (src, dst) = (range("src", 0), range("dst", 0));
+        let copy = mbox_range_copy(IO, &src, &dst, 4, 3);
+        let result = host(copy, |_| Reply::not_found());
+        assert!(matches!(result, Err(MboxRangeCopyError::Fs(err)) if err.path.as_str() == "src"));
     }
 }

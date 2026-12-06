@@ -4,177 +4,113 @@
 //! holding its children keeps its name. The Thunderbird summary of the
 //! source is removed, Thunderbird rebuilding one for the target.
 
-use core::fmt;
-
+use io_free::{fs::FsIo, io::Io};
 use log::debug;
 use thiserror::Error;
 
-use crate::{coroutine::*, path::MboxFsPath, store::MSF};
+use crate::{
+    coroutine::{MboxFsError, file_meta, file_remove},
+    path::MboxFsPath,
+    store::MSF,
+};
 
-/// Failure causes of a [`MboxRename`] step.
+/// Failure causes of [`mbox_rename`].
 #[derive(Clone, Debug, Error)]
 pub enum MboxRenameError {
-    /// A reply arrived that does not match the awaited step.
-    #[error("Mbox rename failed: unexpected arg {0:?}")]
-    UnexpectedArg(Option<MboxReply>),
     /// The source does not exist.
     #[error("Mbox rename failed: {0} not found")]
     NotFound(MboxFsPath),
     /// The target already exists.
     #[error("Mbox rename failed: {0} already exists")]
     AlreadyExists(MboxFsPath),
+    /// A filesystem request failed.
+    #[error(transparent)]
+    Fs(#[from] MboxFsError),
 }
 
-/// Renames an mbox file, refusing to overwrite another.
-#[derive(Debug)]
-pub struct MboxRename {
-    from: MboxFsPath,
-    to: MboxFsPath,
-    state: State,
-}
-
-impl MboxRename {
-    /// Builds a coroutine renaming the mbox at `from` to `to`.
-    pub fn new(from: MboxFsPath, to: MboxFsPath) -> Self {
-        Self {
-            from,
-            to,
-            state: State::Start,
-        }
+/// Renames the mbox file at `from` to `to`, refusing to overwrite another.
+pub async fn mbox_rename<V: FsIo>(
+    io: Io<V>,
+    from: &MboxFsPath,
+    to: &MboxFsPath,
+) -> Result<(), MboxRenameError> {
+    if file_meta(io, from).await?.is_none() {
+        return Err(MboxRenameError::NotFound(from.clone()));
     }
-}
 
-impl MboxCoroutine for MboxRename {
-    type Yield = MboxYield;
-    type Return = Result<(), MboxRenameError>;
-
-    fn resume(&mut self, arg: Option<MboxReply>) -> MboxCoroutineState<Self::Yield, Self::Return> {
-        match (&self.state, arg) {
-            (State::Start, None) => {
-                self.state = State::StatFrom;
-                MboxCoroutineState::Yielded(MboxYield::WantsFileMeta(self.from.clone()))
-            }
-            (State::StatFrom, Some(MboxReply::FileMeta(None))) => {
-                MboxCoroutineState::Complete(Err(MboxRenameError::NotFound(self.from.clone())))
-            }
-            (State::StatFrom, Some(MboxReply::FileMeta(Some(_)))) => {
-                self.state = State::StatTo;
-                MboxCoroutineState::Yielded(MboxYield::WantsFileMeta(self.to.clone()))
-            }
-            (State::StatTo, Some(MboxReply::FileMeta(Some(_)))) => {
-                MboxCoroutineState::Complete(Err(MboxRenameError::AlreadyExists(self.to.clone())))
-            }
-            (State::StatTo, Some(MboxReply::FileMeta(None))) => match self.to.parent() {
-                Some(parent) => {
-                    self.state = State::CreateDir;
-                    MboxCoroutineState::Yielded(MboxYield::WantsDirCreate(parent))
-                }
-                None => {
-                    self.state = State::CreateDir;
-                    self.resume(Some(MboxReply::DirCreate))
-                }
-            },
-            (State::CreateDir, Some(MboxReply::DirCreate)) => {
-                self.state = State::Rename;
-                MboxCoroutineState::Yielded(MboxYield::WantsRename {
-                    from: self.from.clone(),
-                    to: self.to.clone(),
-                })
-            }
-            (State::Rename, Some(MboxReply::Rename)) => {
-                debug!("mbox renamed");
-                self.state = State::RemoveSummary;
-                let summary = self.from.with_suffix(MSF);
-                MboxCoroutineState::Yielded(MboxYield::WantsFileRemove(summary))
-            }
-            (State::RemoveSummary, Some(MboxReply::FileRemove)) => {
-                self.state = State::Done;
-                MboxCoroutineState::Complete(Ok(()))
-            }
-            (_, arg) => MboxCoroutineState::Complete(Err(MboxRenameError::UnexpectedArg(arg))),
-        }
+    if file_meta(io, to).await?.is_some() {
+        return Err(MboxRenameError::AlreadyExists(to.clone()));
     }
-}
 
-#[derive(Debug)]
-enum State {
-    Start,
-    StatFrom,
-    StatTo,
-    CreateDir,
-    Rename,
-    RemoveSummary,
-    Done,
-}
-
-impl fmt::Display for State {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Start => f.write_str("start"),
-            Self::StatFrom => f.write_str("stat source"),
-            Self::StatTo => f.write_str("stat target"),
-            Self::CreateDir => f.write_str("create parent"),
-            Self::Rename => f.write_str("rename file"),
-            Self::RemoveSummary => f.write_str("remove summary"),
-            Self::Done => f.write_str("done"),
-        }
+    if let Some(parent) = to.parent() {
+        let created = io.dir_create(parent.as_str()).await;
+        created.map_err(|err| MboxFsError::new(&parent, err))?;
     }
+
+    let renamed = io.path_rename(from.as_str(), to.as_str()).await;
+    renamed.map_err(|err| MboxFsError::new(from, err))?;
+    debug!("mbox renamed");
+
+    file_remove(io, &from.with_suffix(MSF)).await?;
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::{coroutine::*, mbox::rename::*, path::MboxFsPath};
+    use crate::{
+        coroutine::script::{Ask, IO, Reply, script},
+        mbox::rename::*,
+        path::MboxFsPath,
+    };
 
-    fn meta(exists: bool) -> Option<MboxReply> {
-        Some(MboxReply::FileMeta(exists.then(MboxFileMeta::default)))
+    fn rename(from: &str, to: &str, steps: &[(Ask, Reply)]) -> Result<(), MboxRenameError> {
+        let (from, to) = (MboxFsPath::new(from), MboxFsPath::new(to));
+        script(mbox_rename(IO, &from, &to), steps)
     }
 
     #[test]
     fn renames_into_a_new_parent() {
-        let mut cor = MboxRename::new(MboxFsPath::new("a"), MboxFsPath::new("b"));
-        cor.resume(None);
-        cor.resume(meta(true));
-        assert!(matches!(
-            cor.resume(meta(false)),
-            MboxCoroutineState::Yielded(MboxYield::WantsRename { .. })
-        ));
-        assert!(matches!(
-            cor.resume(Some(MboxReply::Rename)),
-            MboxCoroutineState::Yielded(MboxYield::WantsFileRemove(p)) if p.as_str() == "a.msf"
-        ));
-        assert!(matches!(
-            cor.resume(Some(MboxReply::FileRemove)),
-            MboxCoroutineState::Complete(Ok(()))
-        ));
+        let steps = [
+            (Ask::meta("a"), Reply::meta(0)),
+            (Ask::meta("b"), Reply::not_found()),
+            (
+                Ask::Rename {
+                    from: "a".into(),
+                    to: "b".into(),
+                },
+                Reply::Done,
+            ),
+            (Ask::Remove("a.msf".into()), Reply::Done),
+        ];
+        rename("a", "b", &steps).unwrap();
 
-        let mut cor = MboxRename::new(MboxFsPath::new("a"), MboxFsPath::new("d/b"));
-        cor.resume(None);
-        cor.resume(meta(true));
-        assert!(matches!(
-            cor.resume(meta(false)),
-            MboxCoroutineState::Yielded(MboxYield::WantsDirCreate(_))
-        ));
+        let steps = [
+            (Ask::meta("a"), Reply::meta(0)),
+            (Ask::meta("d/b"), Reply::not_found()),
+            (Ask::DirCreate("d".into()), Reply::Done),
+            (
+                Ask::Rename {
+                    from: "a".into(),
+                    to: "d/b".into(),
+                },
+                Reply::Done,
+            ),
+            (Ask::Remove("a.msf".into()), Reply::not_found()),
+        ];
+        rename("a", "d/b", &steps).unwrap();
     }
 
     #[test]
     fn refuses_missing_sources_and_existing_targets() {
-        let mut cor = MboxRename::new(MboxFsPath::new("a"), MboxFsPath::new("b"));
-        cor.resume(None);
-        assert!(matches!(
-            cor.resume(meta(false)),
-            MboxCoroutineState::Complete(Err(MboxRenameError::NotFound(_)))
-        ));
+        let steps = [(Ask::meta("a"), Reply::not_found())];
+        let result = rename("a", "b", &steps);
+        assert!(matches!(result, Err(MboxRenameError::NotFound(_))));
 
-        let mut cor = MboxRename::new(MboxFsPath::new("a"), MboxFsPath::new("b"));
-        cor.resume(None);
-        cor.resume(meta(true));
-        assert!(matches!(
-            cor.resume(meta(true)),
-            MboxCoroutineState::Complete(Err(MboxRenameError::AlreadyExists(_)))
-        ));
-        assert!(matches!(
-            cor.resume(None),
-            MboxCoroutineState::Complete(Err(MboxRenameError::UnexpectedArg(None)))
-        ));
+        let steps = [
+            (Ask::meta("a"), Reply::meta(0)),
+            (Ask::meta("b"), Reply::meta(0)),
+        ];
+        let result = rename("a", "b", &steps);
+        assert!(matches!(result, Err(MboxRenameError::AlreadyExists(_))));
     }
 }

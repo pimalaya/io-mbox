@@ -6,7 +6,9 @@
 //! variants), its quoted body and a separator. The whole batch goes out
 //! in one positioned write at the end of the file, once it is scanned
 //! back: a message that would not read back as one entry, with the
-//! scanner options given, fails the append before the write.
+//! scanner options given, fails the append before the write. A write
+//! that fails leaves the file at its former length: the host restores it
+//! ([`FsFileWriteRange`](io_free::fs::FsFileWriteRange)).
 //!
 //! Messages are stored with LF line endings, as MTAs deliver them: a
 //! CRLF message is converted. Other readers do not take a CRLF `From_`
@@ -16,44 +18,49 @@
 //! # Example
 //!
 //! ```rust,no_run
-//! use io_mbox::{client::MboxClient, entry::append::MboxEntryAppendItem};
+//! use io_mbox::{client::MboxClientStd, entry::append::MboxEntryAppendItem};
 //!
-//! let client = MboxClient::new("/path/to/mail");
+//! let client = MboxClientStd::new("/path/to/mail");
 //! let item = MboxEntryAppendItem {
 //!     contents: b"Subject: hello\n\nworld\n".to_vec(),
 //!     ..Default::default()
 //! };
-//! let entries = client.append("archive", vec![item]).unwrap();
+//! let entries = client.entry_append_by_name("archive", vec![item]).unwrap();
 //!
 //! println!("appended {}", entries[0].id);
 //! ```
 
-use core::{fmt, mem};
+use core::time::Duration;
 
 use alloc::{string::String, vec::Vec};
 
+use io_free::io::Io;
 use log::{debug, trace};
 use thiserror::Error;
 
 use crate::{
-    coroutine::*,
+    coroutine::{
+        MboxFsError, MboxWallClock, MboxWriteIo, file_meta, file_read, file_sync, file_write,
+        mbox_replaced,
+    },
     entry::MboxEntry,
     flag::{FLAG_FIELDS, MboxFlags},
     format::MboxFormat,
     from_line::{HEAD_LEN, MboxFromLine},
     header,
-    lock::{MboxLock, MboxLockOptions, acquire::*, release::*},
-    mbox_try,
+    lock::{
+        MboxLockOptions,
+        acquire::{MboxLockAcquireError, lock_acquire},
+        mbox_lock_release_after,
+        release::MboxLockReleaseError,
+    },
     path::MboxFsPath,
     scan::{MboxScanner, MboxScannerOptions},
 };
 
-/// Failure causes of a [`MboxEntryAppend`] step.
+/// Failure causes of [`mbox_entry_append`].
 #[derive(Clone, Debug, Error)]
 pub enum MboxEntryAppendError {
-    /// A reply arrived that does not match the awaited step.
-    #[error("Mbox message append failed: unexpected arg {0:?}")]
-    UnexpectedArg(Option<MboxReply>),
     /// The mbox does not exist.
     #[error("Mbox message append failed: {0} not found")]
     NotFound(MboxFsPath),
@@ -63,12 +70,30 @@ pub enum MboxEntryAppendError {
     /// The message at this index would not read back as one message.
     #[error("Mbox message append failed: message {0} would not read back as one message")]
     Unreadable(usize),
+    /// Another program renamed, removed or replaced the mbox while it was
+    /// locked: the request that found it out wrote nothing, and the append
+    /// stopped there.
+    #[error("Mbox message append failed: {0} was replaced by another program while locked")]
+    Replaced(MboxFsPath),
     /// The locks could not be taken.
     #[error(transparent)]
     Lock(#[from] MboxLockAcquireError),
     /// The locks could not be released.
     #[error(transparent)]
     Unlock(#[from] MboxLockReleaseError),
+    /// A filesystem request failed.
+    #[error(transparent)]
+    Fs(#[from] MboxFsError),
+}
+
+impl MboxEntryAppendError {
+    /// The lock error this append failed with, if any.
+    pub fn lock(&self) -> Option<&MboxLockAcquireError> {
+        match self {
+            Self::Lock(err) => Some(err),
+            _ => None,
+        }
+    }
 }
 
 /// A message to append.
@@ -83,11 +108,11 @@ pub struct MboxEntryAppendItem {
     /// `Return-Path` or `From` field, else `MAILER-DAEMON`.
     pub sender: Option<String>,
     /// Delivery date for the `From_` line, seconds since the Unix epoch.
-    /// Unset, the current time.
+    /// Unset, the wall clock the append was given.
     pub timestamp: Option<i64>,
 }
 
-/// Options of a [`MboxEntryAppend`].
+/// Options of [`mbox_entry_append`].
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct MboxEntryAppendOptions {
     /// Format to write in, mboxrd when unset.
@@ -98,236 +123,142 @@ pub struct MboxEntryAppendOptions {
     pub scanner: MboxScannerOptions,
 }
 
-/// Appends messages to an mbox, under lock.
+/// Appends `items` to the mbox at `path`, under lock.
+///
+/// `now` is the wall clock, the time since the Unix epoch: the date of a
+/// `From_` line an item gives none, and what a busy dotlock's age is
+/// judged against.
 ///
 /// The returned entries carry content ids. A message already present
 /// in the file gets the id of its first copy rather than a numbered one:
 /// sync the index for exact ids.
-#[derive(Debug)]
-pub struct MboxEntryAppend {
-    path: MboxFsPath,
-    items: Vec<MboxEntryAppendItem>,
-    opts: MboxEntryAppendOptions,
-    lock: Option<MboxLock>,
-    size: u64,
-    entries: Vec<MboxEntry>,
-    result: Option<Result<Vec<MboxEntry>, MboxEntryAppendError>>,
-    state: State,
+pub async fn mbox_entry_append<V: MboxWriteIo>(
+    io: Io<V>,
+    path: &MboxFsPath,
+    items: &[MboxEntryAppendItem],
+    opts: &MboxEntryAppendOptions,
+    now: Duration,
+) -> Result<Vec<MboxEntry>, MboxEntryAppendError> {
+    let mut clock = MboxWallClock::start(io, now, &opts.lock).await;
+    entry_append(io, path, items, opts, &mut clock).await
 }
 
-impl MboxEntryAppend {
-    /// Builds a coroutine appending `items` to the mbox at `path`.
-    pub fn new(
-        path: MboxFsPath,
-        items: Vec<MboxEntryAppendItem>,
-        opts: MboxEntryAppendOptions,
-    ) -> Self {
-        Self {
-            path,
-            items,
-            opts,
-            lock: None,
-            size: 0,
-            entries: Vec::new(),
-            result: None,
-            state: State::Check,
-        }
+/// Appends as [`mbox_entry_append`] does, the wall clock read from `clock`,
+/// which the coroutine given it started.
+pub(crate) async fn entry_append<V: MboxWriteIo>(
+    io: Io<V>,
+    path: &MboxFsPath,
+    items: &[MboxEntryAppendItem],
+    opts: &MboxEntryAppendOptions,
+    clock: &mut MboxWallClock,
+) -> Result<Vec<MboxEntry>, MboxEntryAppendError> {
+    if file_meta(io, path).await?.is_none() {
+        return Err(MboxEntryAppendError::NotFound(path.clone()));
     }
 
-    /// Releases the locks, then completes with `result`.
-    fn finish(
-        &mut self,
-        result: Result<Vec<MboxEntry>, MboxEntryAppendError>,
-    ) -> MboxCoroutineState<MboxYield, <Self as MboxCoroutine>::Return> {
-        let Some(lock) = self.lock.take() else {
-            self.state = State::Done;
-            return MboxCoroutineState::Complete(result);
-        };
-        self.result = Some(result);
-        self.state = State::Release(MboxLockRelease::new(lock));
-        self.resume(None)
-    }
+    let lock = lock_acquire(io, path, &opts.lock, clock).await?;
+    let result = append(io, path, items, opts, clock.given()).await;
 
-    /// Reads the last bytes of the file, to pad the previous message.
-    fn read_end(&mut self) -> MboxCoroutineState<MboxYield, <Self as MboxCoroutine>::Return> {
-        let len = self.size.min(3);
-        self.state = State::ReadEnd;
-        MboxCoroutineState::Yielded(MboxYield::WantsFileRead {
-            path: self.path.clone(),
-            offset: self.size - len,
-            len: len as usize,
-        })
-    }
-
-    fn write(
-        &mut self,
-        tail: &[u8],
-        now: i64,
-    ) -> MboxCoroutineState<MboxYield, <Self as MboxCoroutine>::Return> {
-        let mut bytes = Vec::new();
-        if self.size > 0 {
-            if !tail.ends_with(b"\n") {
-                bytes.push(b'\n');
-            }
-            if !tail.ends_with(b"\n\n") && !tail.ends_with(b"\n\r\n") {
-                bytes.push(b'\n');
-            }
+    let result = result.map_err(|err| match err {
+        MboxEntryAppendError::Fs(err) if mbox_replaced(&err, path) => {
+            MboxEntryAppendError::Replaced(path.clone())
         }
-        let pad = bytes.len();
+        err => err,
+    });
 
-        let mut starts = Vec::with_capacity(self.items.len());
-        for item in mem::take(&mut self.items) {
-            starts.push(self.size + bytes.len() as u64);
-            bytes.extend(render(item, self.opts.format, now));
-        }
-
-        let mut scanner = MboxScanner::new(self.size + pad as u64, self.opts.scanner.clone());
-        self.entries = scanner.feed(&bytes[pad..]);
-        self.entries.extend(scanner.finish());
-
-        let mut offsets = self.entries.iter().map(|entry| entry.offset).peekable();
-        let unreadable = (0..starts.len()).find(|i| {
-            let next = starts.get(i + 1).copied().unwrap_or(u64::MAX);
-            let opened = offsets.next_if_eq(&starts[*i]).is_some();
-            !opened || offsets.peek().is_some_and(|offset| *offset < next)
-        });
-        if let Some(i) = unreadable {
-            return self.finish(Err(MboxEntryAppendError::Unreadable(i)));
-        }
-
-        trace!("bytes: {}", bytes.len());
-        self.state = State::Write;
-        MboxCoroutineState::Yielded(MboxYield::WantsFileWrite {
-            path: self.path.clone(),
-            offset: self.size,
-            bytes,
-        })
-    }
+    mbox_lock_release_after(io, &lock, result).await
 }
 
-impl MboxCoroutine for MboxEntryAppend {
-    type Yield = MboxYield;
-    type Return = Result<Vec<MboxEntry>, MboxEntryAppendError>;
+/// Appends under lock.
+async fn append<V: MboxWriteIo>(
+    io: Io<V>,
+    path: &MboxFsPath,
+    items: &[MboxEntryAppendItem],
+    opts: &MboxEntryAppendOptions,
+    now: Duration,
+) -> Result<Vec<MboxEntry>, MboxEntryAppendError> {
+    let Some(meta) = file_meta(io, path).await? else {
+        return Err(MboxEntryAppendError::NotFound(path.clone()));
+    };
 
-    fn resume(&mut self, arg: Option<MboxReply>) -> MboxCoroutineState<Self::Yield, Self::Return> {
-        match (&mut self.state, arg) {
-            (State::Check, None) => {
-                self.state = State::Checking;
-                MboxCoroutineState::Yielded(MboxYield::WantsFileMeta(self.path.clone()))
-            }
-            (State::Checking, Some(MboxReply::FileMeta(None))) => {
-                let err = MboxEntryAppendError::NotFound(self.path.clone());
-                self.finish(Err(err))
-            }
-            (State::Checking, Some(MboxReply::FileMeta(Some(_)))) => {
-                let acquire = MboxLockAcquire::new(self.path.clone(), self.opts.lock.clone());
-                self.state = State::Lock(acquire);
-                self.resume(None)
-            }
-            (State::Lock(acquire), arg) => {
-                self.lock = Some(mbox_try!(acquire, arg));
-                self.state = State::Stat;
-                MboxCoroutineState::Yielded(MboxYield::WantsFileMeta(self.path.clone()))
-            }
-            (State::Stat, Some(MboxReply::FileMeta(None))) => {
-                let err = MboxEntryAppendError::NotFound(self.path.clone());
-                self.finish(Err(err))
-            }
-            (State::Stat, Some(MboxReply::FileMeta(Some(meta)))) if meta.size > 0 => {
-                self.size = meta.size;
-                self.state = State::ReadHead;
-                MboxCoroutineState::Yielded(MboxYield::WantsFileRead {
-                    path: self.path.clone(),
-                    offset: 0,
-                    len: meta.size.min(HEAD_LEN) as usize,
-                })
-            }
-            (State::ReadHead, Some(MboxReply::FileRead(head))) => {
-                if !MboxFromLine::opens_mbox(&head) {
-                    let err = MboxEntryAppendError::NotMbox(self.path.clone());
-                    return self.finish(Err(err));
-                }
-                self.read_end()
-            }
-            (State::Stat, Some(MboxReply::FileMeta(Some(meta)))) => {
-                self.size = meta.size;
-                self.read_end()
-            }
-            (State::ReadEnd, Some(MboxReply::FileRead(tail))) => {
-                self.state = State::Time(tail);
-                MboxCoroutineState::Yielded(MboxYield::WantsTime)
-            }
-            (State::Time(tail), Some(MboxReply::Time { secs, .. })) => {
-                let tail = mem::take(tail);
-                self.write(&tail, secs as i64)
-            }
-            (State::Write, Some(MboxReply::FileWrite)) => {
-                self.state = State::Sync;
-                MboxCoroutineState::Yielded(MboxYield::WantsFileSync(self.path.clone()))
-            }
-            (State::Sync, Some(MboxReply::FileSync)) => {
-                let entries = mem::take(&mut self.entries);
-                debug!("appended mbox messages");
-                trace!("count: {}", entries.len());
-                self.finish(Ok(entries))
-            }
-            (State::Release(release), arg) => {
-                mbox_try!(release, arg);
-                self.state = State::Done;
-                let result = self.result.take().unwrap_or(Ok(Vec::new()));
-                MboxCoroutineState::Complete(result)
-            }
-            (_, arg) => self.finish(Err(MboxEntryAppendError::UnexpectedArg(arg))),
+    let size = meta.size;
+
+    if size > 0 {
+        let head = file_read(io, path, 0, size.min(HEAD_LEN) as usize).await?;
+
+        if !MboxFromLine::opens_mbox(&head) {
+            return Err(MboxEntryAppendError::NotMbox(path.clone()));
         }
     }
-}
 
-#[derive(Debug)]
-enum State {
-    Check,
-    Checking,
-    Lock(MboxLockAcquire),
-    Stat,
-    ReadHead,
-    ReadEnd,
-    Time(Vec<u8>),
-    Write,
-    Sync,
-    Release(MboxLockRelease),
-    Done,
-}
+    let len = size.min(3);
+    let tail = file_read(io, path, size - len, len as usize).await?;
 
-impl fmt::Display for State {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Check => f.write_str("start"),
-            Self::Checking => f.write_str("check mbox"),
-            Self::Lock(_) => f.write_str("lock mbox"),
-            Self::Stat => f.write_str("stat mbox"),
-            Self::ReadHead => f.write_str("read head"),
-            Self::ReadEnd => f.write_str("read end"),
-            Self::Time(_) => f.write_str("read time"),
-            Self::Write => f.write_str("write messages"),
-            Self::Sync => f.write_str("sync mbox"),
-            Self::Release(_) => f.write_str("unlock mbox"),
-            Self::Done => f.write_str("done"),
+    let mut bytes = Vec::new();
+
+    if size > 0 {
+        if !tail.ends_with(b"\n") {
+            bytes.push(b'\n');
+        }
+
+        if !tail.ends_with(b"\n\n") && !tail.ends_with(b"\n\r\n") {
+            bytes.push(b'\n');
         }
     }
+
+    let pad = bytes.len();
+    let now = now.as_secs() as i64;
+    let mut starts = Vec::with_capacity(items.len());
+
+    for item in items {
+        starts.push(size + bytes.len() as u64);
+        bytes.extend(render(item, opts.format, now));
+    }
+
+    let mut scanner = MboxScanner::new(size + pad as u64, opts.scanner.clone());
+    let mut entries = scanner.feed(&bytes[pad..]);
+    entries.extend(scanner.finish());
+
+    if let Some(i) = unreadable(&entries, &starts) {
+        return Err(MboxEntryAppendError::Unreadable(i));
+    }
+
+    trace!("bytes: {}", bytes.len());
+    file_write(io, path, size, bytes).await?;
+    file_sync(io, path).await?;
+
+    debug!("appended mbox messages");
+    trace!("count: {}", entries.len());
+    Ok(entries)
+}
+
+/// The first message, by index, whose rendered bytes starting at `starts`
+/// do not read back as exactly one of `entries`, opening on its own
+/// `From_` line.
+fn unreadable(entries: &[MboxEntry], starts: &[u64]) -> Option<usize> {
+    let mut offsets = entries.iter().map(|entry| entry.offset).peekable();
+
+    (0..starts.len()).find(|i| {
+        let next = starts.get(i + 1).copied().unwrap_or(u64::MAX);
+        let opened = offsets.next_if_eq(&starts[*i]).is_some();
+        !opened || offsets.peek().is_some_and(|offset| *offset < next)
+    })
 }
 
 /// Renders one message as stored: `From_` line, header, quoted body and
 /// separator.
-pub(crate) fn render(item: MboxEntryAppendItem, format: MboxFormat, now: i64) -> Vec<u8> {
-    // NOTE: mbox is an LF format, as MTAs deliver it. A reader that meets
-    // a CRLF `From_` line takes it for body text, and a rewrite then
-    // quotes it, merging the message into the previous one.
+///
+/// mbox is an LF format, as MTAs deliver it: a reader that meets a CRLF
+/// `From_` line takes it for body text, and a rewrite then quotes it,
+/// merging the message into the previous one.
+pub(crate) fn render(item: &MboxEntryAppendItem, format: MboxFormat, now: i64) -> Vec<u8> {
     let contents = to_lf(&item.contents);
 
     let header_end = header_end(&contents);
     let (head, rest) = contents.split_at(header_end);
     let eol: &[u8] = b"\n";
 
-    let sender = item.sender.unwrap_or_else(|| {
+    let sender = item.sender.clone().unwrap_or_else(|| {
         header::find(head, "Return-Path")
             .or_else(|| header::find(head, "From"))
             .and_then(|value| header::addr_spec(&value))
@@ -416,10 +347,14 @@ pub(crate) fn strip_fields(head: &[u8], names: &[&str]) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
+    use core::time::Duration;
+
     use alloc::vec::Vec;
 
+    use io_free::fs::FsError;
+
     use crate::{
-        coroutine::*,
+        coroutine::script::{Ask, IO, MemFs, Reply, host, script},
         entry::append::*,
         flag::{MboxFlag, MboxFlags},
         format::MboxFormat,
@@ -452,38 +387,17 @@ mod tests {
         items: Vec<MboxEntryAppendItem>,
         opts: MboxEntryAppendOptions,
     ) -> Result<Vec<MboxEntry>, MboxEntryAppendError> {
-        let mut cor = MboxEntryAppend::new(MboxFsPath::new("mbox"), items, opts);
-        let mut arg = None;
-        loop {
-            match cor.resume(arg.take()) {
-                MboxCoroutineState::Complete(result) => return result,
-                MboxCoroutineState::Yielded(MboxYield::WantsFileMeta(_)) => {
-                    let meta = MboxFileMeta {
-                        size: file.len() as u64,
-                        ..Default::default()
-                    };
-                    arg = Some(MboxReply::FileMeta(Some(meta)));
-                }
-                MboxCoroutineState::Yielded(MboxYield::WantsFileRead { offset, len, .. }) => {
-                    let start = offset as usize;
-                    arg = Some(MboxReply::FileRead(file[start..start + len].to_vec()));
-                }
-                MboxCoroutineState::Yielded(MboxYield::WantsTime) => {
-                    arg = Some(MboxReply::Time { secs: 0, nanos: 0 });
-                }
-                MboxCoroutineState::Yielded(MboxYield::WantsFileWrite {
-                    offset, bytes, ..
-                }) => {
-                    assert_eq!(offset as usize, file.len());
-                    file.extend(bytes);
-                    arg = Some(MboxReply::FileWrite);
-                }
-                MboxCoroutineState::Yielded(MboxYield::WantsFileSync(_)) => {
-                    arg = Some(MboxReply::FileSync);
-                }
-                state => panic!("unexpected {state:?}"),
+        let mut fs = MemFs::mbox(file);
+        let path = MboxFsPath::new("mbox");
+        let append = mbox_entry_append(IO, &path, &items, &opts, Duration::ZERO);
+        let result = host(append, |ask| {
+            if let Ask::WriteRange { offset, .. } = &ask {
+                assert_eq!(*offset as usize, fs.bytes().len());
             }
-        }
+            fs.answer(ask)
+        });
+        *file = fs.bytes().to_vec();
+        result
     }
 
     #[test]
@@ -618,41 +532,74 @@ From MAILER-DAEMON Thu Jan  1 00:00:00 1970\nSubject: y\n\nno newline\n\n"
             },
             ..Default::default()
         };
-        let mut cor = MboxEntryAppend::new(MboxFsPath::new("mbox"), Vec::new(), opts.clone());
-        cor.resume(None);
-        assert!(matches!(
-            cor.resume(Some(MboxReply::FileMeta(None))),
-            MboxCoroutineState::Complete(Err(MboxEntryAppendError::NotFound(_)))
-        ));
+        let path = MboxFsPath::new("mbox");
+        let append = |opts| mbox_entry_append(IO, &path, &[], opts, Duration::ZERO);
 
-        let mut cor = MboxEntryAppend::new(MboxFsPath::new("mbox"), Vec::new(), opts);
-        cor.resume(None);
-        let state = cor.resume(Some(MboxReply::FileMeta(Some(Default::default()))));
-        assert!(matches!(
-            state,
-            MboxCoroutineState::Yielded(MboxYield::WantsFcntlLock(_))
-        ));
-        cor.resume(Some(MboxReply::FcntlLock(true)));
-        let state = cor.resume(Some(MboxReply::FileMeta(None)));
-        assert!(matches!(
-            state,
-            MboxCoroutineState::Yielded(MboxYield::WantsFcntlUnlock(_))
-        ));
-        let state = cor.resume(Some(MboxReply::FcntlUnlock));
-        assert!(matches!(
-            state,
-            MboxCoroutineState::Complete(Err(MboxEntryAppendError::NotFound(_)))
-        ));
+        let steps = [(Ask::meta("mbox"), Reply::not_found())];
+        let result = script(append(&opts), &steps);
+        assert!(matches!(result, Err(MboxEntryAppendError::NotFound(_))));
+
+        let steps = [
+            (Ask::meta("mbox"), Reply::meta(0)),
+            (Ask::FcntlLock("mbox".into()), Reply::Bool(true)),
+            (Ask::meta("mbox"), Reply::not_found()),
+            (Ask::FcntlUnlock("mbox".into()), Reply::Done),
+        ];
+        let result = script(append(&opts), &steps);
+        assert!(matches!(result, Err(MboxEntryAppendError::NotFound(_))));
     }
 
     #[test]
     fn unexpected_replies_release_the_locks() {
-        let mut cor = MboxEntryAppend::new(MboxFsPath::new("mbox"), Vec::new(), unlocked());
-        cor.resume(None);
-        let state = cor.resume(Some(MboxReply::Sleep));
-        assert!(matches!(
-            state,
-            MboxCoroutineState::Complete(Err(MboxEntryAppendError::UnexpectedArg(_)))
-        ));
+        let opts = MboxEntryAppendOptions {
+            lock: MboxLockOptions {
+                skip_dotlock: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let path = MboxFsPath::new("mbox");
+        let append = |opts| mbox_entry_append(IO, &path, &[], opts, Duration::ZERO);
+
+        let steps = [
+            (Ask::meta("mbox"), Reply::meta(10)),
+            (Ask::FcntlLock("mbox".into()), Reply::Bool(true)),
+            (Ask::meta("mbox"), Reply::meta(10)),
+            (
+                Ask::read("mbox", 0, 10),
+                Reply::Fail(FsError::PermissionDenied),
+            ),
+            (Ask::FcntlUnlock("mbox".into()), Reply::Done),
+        ];
+        let result = script(append(&opts), &steps);
+        assert!(matches!(result, Err(MboxEntryAppendError::Fs(_))));
+
+        let steps = [
+            (Ask::meta("mbox"), Reply::meta(10)),
+            (Ask::FcntlLock("mbox".into()), Reply::Bool(true)),
+            (Ask::meta("mbox"), Reply::meta(10)),
+            (Ask::read("mbox", 0, 10), Reply::Fail(FsError::Interrupted)),
+        ];
+        let result = script(append(&opts), &steps);
+        assert!(matches!(result, Err(MboxEntryAppendError::Fs(_))));
+    }
+
+    #[test]
+    fn a_from_line_without_date_takes_the_wall_clock_given() {
+        let mut fs = MemFs::mbox(b"");
+        let path = MboxFsPath::new("mbox");
+        let item = MboxEntryAppendItem {
+            contents: b"Subject: x\n\nbody\n".to_vec(),
+            ..Default::default()
+        };
+        let now = Duration::from_secs(86_400);
+        let (items, opts) = ([item], unlocked());
+        let append = mbox_entry_append(IO, &path, &items, &opts, now);
+        let entries = host(append, |ask| fs.answer(ask)).unwrap();
+        assert_eq!(entries[0].timestamp, 86_400);
+        assert!(
+            fs.bytes()
+                .starts_with(b"From MAILER-DAEMON Fri Jan  2 00:00:00 1970\n")
+        );
     }
 }

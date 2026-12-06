@@ -1,238 +1,259 @@
 //! I/O-free coroutine taking the dotlock and the fcntl lock of an mbox.
 
-use core::fmt;
+use core::time::Duration;
 
-use alloc::boxed::Box;
-
+use io_free::{fs::FsError, io::Io, time::TimeInterrupted};
 use log::{debug, trace};
 use thiserror::Error;
 
 use crate::{
-    coroutine::*,
-    lock::{MboxLock, MboxLockOptions, RETRY_MS, STALE_SECS, TIMEOUT_SECS},
+    coroutine::{MboxFsError, MboxWallClock, MboxWriteIo, file_meta, file_remove, interrupted},
+    lock::{
+        MboxDotlockCreate, MboxDotlockRemove, MboxFcntlLock, MboxLock, MboxLockOptions, RETRY_MS,
+        STALE_SECS, TIMEOUT_SECS,
+    },
     path::MboxFsPath,
 };
 
-/// Failure causes of a [`MboxLockAcquire`] step.
+/// Failure causes of [`mbox_lock_acquire`].
 #[derive(Clone, Debug, Error)]
 pub enum MboxLockAcquireError {
-    /// A reply arrived that does not match the awaited step.
-    #[error("Mbox lock failed: unexpected arg {0:?}")]
-    UnexpectedArg(Option<MboxReply>),
     /// Another process kept the dotlock past the timeout.
     #[error("Mbox lock failed: {0} is held by another process")]
     DotlockBusy(MboxFsPath),
     /// Another process kept the fcntl lock past the timeout.
     #[error("Mbox lock failed: {0} is locked by another process")]
     FcntlBusy(MboxFsPath),
+    /// The dotlock could not be created for lack of permission, as in a
+    /// spool directory the user cannot write to.
+    #[error(
+        "Cannot create dotlock {0}: permission denied, skip dotlocking to rely on fcntl locks alone"
+    )]
+    DotlockDenied(MboxFsPath),
+    /// The host interrupted the wait between two attempts.
+    #[error("Mbox lock failed: the wait for a busy lock was interrupted")]
+    Interrupted(#[source] TimeInterrupted),
+    /// A filesystem or lock request failed.
+    #[error(transparent)]
+    Fs(#[from] MboxFsError),
 }
 
-/// Takes the locks of an mbox, retrying while another process holds
-/// them.
-#[derive(Debug)]
-pub struct MboxLockAcquire {
-    lock: MboxLock,
-    opts: MboxLockOptions,
-    attempts: u64,
-    state: State,
+/// How many attempts a busy lock gets within the timeout of `opts`, one at
+/// least, however large the timeout.
+pub(crate) fn max_attempts(opts: &MboxLockOptions) -> u64 {
+    let timeout = opts.timeout_secs.unwrap_or(TIMEOUT_SECS);
+    (timeout.saturating_mul(1000) / RETRY_MS).max(1)
 }
 
-impl MboxLockAcquire {
-    /// Builds a coroutine locking the mbox at `path`.
-    pub fn new(path: MboxFsPath, opts: MboxLockOptions) -> Self {
-        Self {
-            lock: MboxLock {
-                path,
-                dotlock: false,
-                fcntl: false,
-            },
-            opts,
-            attempts: 0,
-            state: State::Start,
-        }
-    }
-
-    fn max_attempts(&self) -> u64 {
-        let timeout = self.opts.timeout_secs.unwrap_or(TIMEOUT_SECS);
-        (timeout.saturating_mul(1000) / RETRY_MS).max(1)
-    }
-
-    fn dotlock(&mut self) -> MboxCoroutineState<MboxYield, <Self as MboxCoroutine>::Return> {
-        self.state = State::CreateDotlock;
-        let path = MboxLock::dotlock_path(&self.lock.path);
-        MboxCoroutineState::Yielded(MboxYield::WantsDotlockCreate(path))
-    }
-
-    fn fcntl(&mut self) -> MboxCoroutineState<MboxYield, <Self as MboxCoroutine>::Return> {
-        if self.opts.skip_fcntl {
-            return self.done();
-        }
-        self.attempts = 0;
-        self.state = State::LockFcntl;
-        MboxCoroutineState::Yielded(MboxYield::WantsFcntlLock(self.lock.path.clone()))
-    }
-
-    fn done(&mut self) -> MboxCoroutineState<MboxYield, <Self as MboxCoroutine>::Return> {
-        debug!("mbox locked");
-        trace!("lock: {:?}", self.lock);
-        self.state = State::Done;
-        MboxCoroutineState::Complete(Ok(self.lock.clone()))
-    }
-
-    /// Sleeps before the next attempt, or gives up with `err`.
-    fn retry(
-        &mut self,
-        next: State,
-        err: MboxLockAcquireError,
-    ) -> MboxCoroutineState<MboxYield, <Self as MboxCoroutine>::Return> {
-        self.attempts += 1;
-        if self.attempts >= self.max_attempts() {
-            if self.lock.dotlock {
-                self.state = State::Abort(err);
-                let path = MboxLock::dotlock_path(&self.lock.path);
-                return MboxCoroutineState::Yielded(MboxYield::WantsDotlockRemove(path));
-            }
-            return MboxCoroutineState::Complete(Err(err));
-        }
-        self.state = State::Sleep(next.into());
-        MboxCoroutineState::Yielded(MboxYield::WantsSleep(RETRY_MS))
-    }
+/// Takes the locks of the mbox at `path`, retrying every 100 ms while
+/// another process holds them, up to the timeout of `opts`.
+///
+/// `now` is the wall clock, the time since the Unix epoch, which a busy
+/// dotlock's age is judged against; the host's monotonic clock, read first
+/// thing when a dotlock is to be taken, counts on from it. A dotlock older
+/// than the stale age of `opts` is broken. A fcntl lock still busy at the
+/// timeout releases the dotlock taken before failing.
+pub async fn mbox_lock_acquire<V: MboxWriteIo>(
+    io: Io<V>,
+    path: &MboxFsPath,
+    opts: &MboxLockOptions,
+    now: Duration,
+) -> Result<MboxLock, MboxLockAcquireError> {
+    let mut clock = MboxWallClock::start(io, now, opts).await;
+    lock_acquire(io, path, opts, &mut clock).await
 }
 
-impl MboxCoroutine for MboxLockAcquire {
-    type Yield = MboxYield;
-    type Return = Result<MboxLock, MboxLockAcquireError>;
+/// Takes the locks as [`mbox_lock_acquire`] does, a busy dotlock's age
+/// judged against `clock`, which the coroutine given the wall clock
+/// started.
+pub(crate) async fn lock_acquire<V: MboxWriteIo>(
+    io: Io<V>,
+    path: &MboxFsPath,
+    opts: &MboxLockOptions,
+    clock: &mut MboxWallClock,
+) -> Result<MboxLock, MboxLockAcquireError> {
+    let mut lock = MboxLock {
+        path: path.clone(),
+        dotlock: false,
+        fcntl: false,
+    };
 
-    fn resume(&mut self, arg: Option<MboxReply>) -> MboxCoroutineState<Self::Yield, Self::Return> {
-        let dotlock = MboxLock::dotlock_path(&self.lock.path);
+    if !opts.skip_dotlock {
+        dotlock(io, &mut lock, opts, clock).await?;
+    }
 
-        match (&mut self.state, arg) {
-            (State::Start, None) if self.opts.skip_dotlock => self.fcntl(),
-            (State::Start, None) => self.dotlock(),
-            (State::CreateDotlock, Some(MboxReply::DotlockCreate(true))) => {
-                self.lock.dotlock = true;
-                self.fcntl()
-            }
-            (State::CreateDotlock, Some(MboxReply::DotlockCreate(false))) => {
-                self.state = State::StatDotlock;
-                MboxCoroutineState::Yielded(MboxYield::WantsFileMeta(dotlock))
-            }
-            (State::StatDotlock, Some(MboxReply::FileMeta(None))) => self.dotlock(),
-            (State::StatDotlock, Some(MboxReply::FileMeta(Some(meta)))) => {
-                self.state = State::CheckStale(meta.mtime_secs);
-                MboxCoroutineState::Yielded(MboxYield::WantsTime)
-            }
-            (State::CheckStale(mtime), Some(MboxReply::Time { secs, .. })) => {
-                let stale = self.opts.stale_secs.unwrap_or(STALE_SECS) as i64;
-                if secs as i64 - *mtime > stale {
-                    debug!("break stale dotlock");
-                    trace!("path: {dotlock}");
-                    self.state = State::BreakDotlock;
-                    return MboxCoroutineState::Yielded(MboxYield::WantsFileRemove(dotlock));
-                }
-                self.retry(
-                    State::CreateDotlock,
-                    MboxLockAcquireError::DotlockBusy(dotlock),
-                )
-            }
-            (State::BreakDotlock, Some(MboxReply::FileRemove)) => self.dotlock(),
-            (State::LockFcntl, Some(MboxReply::FcntlLock(true))) => {
-                self.lock.fcntl = true;
-                self.done()
-            }
-            (State::LockFcntl, Some(MboxReply::FcntlLock(false))) => {
-                let err = MboxLockAcquireError::FcntlBusy(self.lock.path.clone());
-                self.retry(State::LockFcntl, err)
-            }
-            (State::Sleep(next), Some(MboxReply::Sleep)) => match **next {
-                State::LockFcntl => {
-                    self.state = State::LockFcntl;
-                    MboxCoroutineState::Yielded(MboxYield::WantsFcntlLock(self.lock.path.clone()))
-                }
-                _ => self.dotlock(),
-            },
-            (State::Abort(err), Some(MboxReply::DotlockRemove)) => {
-                let err = err.clone();
-                self.lock.dotlock = false;
-                MboxCoroutineState::Complete(Err(err))
-            }
-            (_, arg) => MboxCoroutineState::Complete(Err(MboxLockAcquireError::UnexpectedArg(arg))),
+    if !opts.skip_fcntl
+        && let Err(err) = fcntl(io, &mut lock, opts).await
+    {
+        if lock.dotlock && !interrupted(&err) {
+            let dotlock = MboxLock::dotlock_path(path);
+            let ask = dotlock.as_str().into();
+            let _ = io
+                .r#yield::<MboxDotlockRemove, _, _>(ask, |reply| reply)
+                .await;
         }
+
+        return Err(err);
+    }
+
+    debug!("mbox locked");
+    trace!("lock: {lock:?}");
+    Ok(lock)
+}
+
+/// Takes the dotlock of `lock`, breaking a stale one.
+async fn dotlock<V: MboxWriteIo>(
+    io: Io<V>,
+    lock: &mut MboxLock,
+    opts: &MboxLockOptions,
+    clock: &mut MboxWallClock,
+) -> Result<(), MboxLockAcquireError> {
+    let dotlock = MboxLock::dotlock_path(&lock.path);
+    let stale = opts.stale_secs.unwrap_or(STALE_SECS);
+    let stale = i64::try_from(stale).unwrap_or(i64::MAX);
+    let max = max_attempts(opts);
+    let mut attempts = 0;
+
+    loop {
+        let ask = dotlock.as_str().into();
+        let created = io.r#yield::<MboxDotlockCreate, _, _>(ask, |reply| reply);
+
+        match created.await {
+            Ok(true) => {
+                lock.dotlock = true;
+                return Ok(());
+            }
+            Ok(false) => {}
+            Err(FsError::PermissionDenied) => {
+                return Err(MboxLockAcquireError::DotlockDenied(dotlock));
+            }
+            Err(err) => return Err(MboxFsError::new(&dotlock, err).into()),
+        }
+
+        let Some(meta) = file_meta(io, &dotlock).await? else {
+            continue;
+        };
+
+        let now = clock.now(io).await.as_secs() as i64;
+
+        if now - meta.mtime_secs > stale {
+            debug!("break stale dotlock");
+            trace!("path: {dotlock}");
+            file_remove(io, &dotlock).await?;
+            continue;
+        }
+
+        attempts += 1;
+
+        if attempts >= max {
+            return Err(MboxLockAcquireError::DotlockBusy(dotlock));
+        }
+
+        retry(io).await?;
     }
 }
 
-#[derive(Debug)]
-enum State {
-    Start,
-    CreateDotlock,
-    StatDotlock,
-    CheckStale(i64),
-    BreakDotlock,
-    LockFcntl,
-    Sleep(Box<State>),
-    Abort(MboxLockAcquireError),
-    Done,
+/// Takes the fcntl lock of `lock`.
+async fn fcntl<V: MboxWriteIo>(
+    io: Io<V>,
+    lock: &mut MboxLock,
+    opts: &MboxLockOptions,
+) -> Result<(), MboxLockAcquireError> {
+    let max = max_attempts(opts);
+    let mut attempts = 0;
+
+    loop {
+        let ask = lock.path.as_str().into();
+        let locked = io.r#yield::<MboxFcntlLock, _, _>(ask, |reply| reply);
+        let locked = locked
+            .await
+            .map_err(|err| MboxFsError::new(&lock.path, err))?;
+
+        if locked {
+            lock.fcntl = true;
+            return Ok(());
+        }
+
+        attempts += 1;
+
+        if attempts >= max {
+            return Err(MboxLockAcquireError::FcntlBusy(lock.path.clone()));
+        }
+
+        retry(io).await?;
+    }
 }
 
-impl fmt::Display for State {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Start => f.write_str("start"),
-            Self::CreateDotlock => f.write_str("create dotlock"),
-            Self::StatDotlock => f.write_str("stat dotlock"),
-            Self::CheckStale(_) => f.write_str("check stale dotlock"),
-            Self::BreakDotlock => f.write_str("break dotlock"),
-            Self::LockFcntl => f.write_str("lock fcntl"),
-            Self::Sleep(_) => f.write_str("sleep"),
-            Self::Abort(_) => f.write_str("abort"),
-            Self::Done => f.write_str("done"),
-        }
-    }
+/// Waits before the next attempt at a busy lock.
+async fn retry<V: MboxWriteIo>(io: Io<V>) -> Result<(), MboxLockAcquireError> {
+    let wait = io.sleep(Duration::from_millis(RETRY_MS)).await;
+    wait.map_err(MboxLockAcquireError::Interrupted)
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::{coroutine::*, lock::acquire::*, path::MboxFsPath};
+    use core::time::Duration;
+
+    use alloc::{string::ToString, vec::Vec};
+
+    use io_free::fs::{FsError, FsKind, FsMeta};
+
+    use crate::{
+        coroutine::script::{Ask, IO, Reply, script},
+        lock::{MboxLockOptions, RETRY_MS, acquire::*},
+        path::MboxFsPath,
+    };
+
+    const RETRY: Duration = Duration::from_millis(RETRY_MS);
 
     fn path() -> MboxFsPath {
         MboxFsPath::new("inbox")
     }
 
-    fn lock(opts: MboxLockOptions) -> MboxLockAcquire {
-        MboxLockAcquire::new(path(), opts)
-    }
-
-    fn expect(cor: &mut MboxLockAcquire, arg: Option<MboxReply>, want: MboxYield) {
-        match cor.resume(arg) {
-            MboxCoroutineState::Yielded(y) => assert_eq!(y, want),
-            state => panic!("expected {want:?}, got {state:?}"),
-        }
-    }
-
-    fn expect_complete(
-        cor: &mut MboxLockAcquire,
-        arg: Option<MboxReply>,
+    /// Takes the locks of `opts` given the wall clock `now`, against
+    /// `steps`, after the read of the monotonic clock at the start, at
+    /// zero, when a dotlock is to be taken.
+    fn lock(
+        opts: MboxLockOptions,
+        now: u64,
+        steps: &[(Ask, Reply)],
     ) -> Result<MboxLock, MboxLockAcquireError> {
-        match cor.resume(arg) {
-            MboxCoroutineState::Complete(result) => result,
-            state => panic!("expected Complete, got {state:?}"),
-        }
+        let path = path();
+        let coroutine = mbox_lock_acquire(IO, &path, &opts, Duration::from_secs(now));
+        let start = (!opts.skip_dotlock).then(|| self::now(0));
+        let steps: Vec<_> = start.into_iter().chain(steps.iter().cloned()).collect();
+        script(coroutine, &steps)
+    }
+
+    fn dotlock_create(created: bool) -> (Ask, Reply) {
+        (
+            Ask::DotlockCreate("inbox.lock".into()),
+            Reply::Bool(created),
+        )
+    }
+
+    fn fcntl_lock(locked: bool) -> (Ask, Reply) {
+        (Ask::FcntlLock("inbox".into()), Reply::Bool(locked))
+    }
+
+    fn dotlock_meta(mtime: u64) -> (Ask, Reply) {
+        let meta = FsMeta {
+            kind: FsKind::File,
+            len: 0,
+            modified: Some(Duration::from_secs(mtime)),
+            inode: 0,
+        };
+        (Ask::meta("inbox.lock"), Reply::Meta(meta))
+    }
+
+    fn now(secs: u64) -> (Ask, Reply) {
+        (Ask::Now, Reply::Now(Duration::from_secs(secs)))
     }
 
     #[test]
     fn takes_both_locks() {
-        let mut cor = lock(Default::default());
-        expect(
-            &mut cor,
-            None,
-            MboxYield::WantsDotlockCreate("inbox.lock".into()),
-        );
-        expect(
-            &mut cor,
-            Some(MboxReply::DotlockCreate(true)),
-            MboxYield::WantsFcntlLock(path()),
-        );
-        let lock = expect_complete(&mut cor, Some(MboxReply::FcntlLock(true))).unwrap();
+        let steps = [dotlock_create(true), fcntl_lock(true)];
+        let lock = lock(Default::default(), 0, &steps).unwrap();
         assert!(lock.dotlock && lock.fcntl);
     }
 
@@ -242,9 +263,7 @@ mod tests {
             skip_dotlock: true,
             ..Default::default()
         };
-        let mut cor = lock(opts);
-        expect(&mut cor, None, MboxYield::WantsFcntlLock(path()));
-        let lock = expect_complete(&mut cor, Some(MboxReply::FcntlLock(true))).unwrap();
+        let lock = self::lock(opts, 0, &[fcntl_lock(true)]).unwrap();
         assert!(!lock.dotlock && lock.fcntl);
 
         let opts = MboxLockOptions {
@@ -252,79 +271,28 @@ mod tests {
             skip_fcntl: true,
             ..Default::default()
         };
-        let lock = expect_complete(&mut self::lock(opts), None).unwrap();
+        let lock = self::lock(opts, 0, &[]).unwrap();
         assert!(!lock.dotlock && !lock.fcntl);
     }
 
     #[test]
     fn waits_for_a_busy_dotlock_then_breaks_it_when_stale() {
-        let mut cor = lock(Default::default());
-        let dotlock = MboxFsPath::new("inbox.lock");
-        expect(
-            &mut cor,
-            None,
-            MboxYield::WantsDotlockCreate(dotlock.clone()),
-        );
-        expect(
-            &mut cor,
-            Some(MboxReply::DotlockCreate(false)),
-            MboxYield::WantsFileMeta(dotlock.clone()),
-        );
-        let meta = MboxFileMeta {
-            mtime_secs: 1000,
-            ..Default::default()
-        };
-        expect(
-            &mut cor,
-            Some(MboxReply::FileMeta(Some(meta))),
-            MboxYield::WantsTime,
-        );
-        expect(
-            &mut cor,
-            Some(MboxReply::Time {
-                secs: 1010,
-                nanos: 0,
-            }),
-            MboxYield::WantsSleep(100),
-        );
-        expect(
-            &mut cor,
-            Some(MboxReply::Sleep),
-            MboxYield::WantsDotlockCreate(dotlock.clone()),
-        );
-        expect(
-            &mut cor,
-            Some(MboxReply::DotlockCreate(false)),
-            MboxYield::WantsFileMeta(dotlock.clone()),
-        );
-        expect(
-            &mut cor,
-            Some(MboxReply::FileMeta(None)),
-            MboxYield::WantsDotlockCreate(dotlock.clone()),
-        );
-        expect(
-            &mut cor,
-            Some(MboxReply::DotlockCreate(false)),
-            MboxYield::WantsFileMeta(dotlock.clone()),
-        );
-        expect(
-            &mut cor,
-            Some(MboxReply::FileMeta(Some(meta))),
-            MboxYield::WantsTime,
-        );
-        expect(
-            &mut cor,
-            Some(MboxReply::Time {
-                secs: 2000,
-                nanos: 0,
-            }),
-            MboxYield::WantsFileRemove(dotlock.clone()),
-        );
-        expect(
-            &mut cor,
-            Some(MboxReply::FileRemove),
-            MboxYield::WantsDotlockCreate(dotlock),
-        );
+        let steps = [
+            dotlock_create(false),
+            dotlock_meta(1000),
+            now(0),
+            (Ask::Sleep(RETRY), Reply::Done),
+            dotlock_create(false),
+            (Ask::meta("inbox.lock"), Reply::not_found()),
+            dotlock_create(false),
+            dotlock_meta(1000),
+            now(990),
+            (Ask::Remove("inbox.lock".into()), Reply::Done),
+            dotlock_create(true),
+            fcntl_lock(true),
+        ];
+        let lock = lock(Default::default(), 1010, &steps).unwrap();
+        assert!(lock.dotlock && lock.fcntl);
     }
 
     #[test]
@@ -333,24 +301,12 @@ mod tests {
             timeout_secs: Some(0),
             ..Default::default()
         };
-        let mut cor = lock(opts);
-        let dotlock = MboxFsPath::new("inbox.lock");
-        expect(
-            &mut cor,
-            None,
-            MboxYield::WantsDotlockCreate(dotlock.clone()),
-        );
-        expect(
-            &mut cor,
-            Some(MboxReply::DotlockCreate(true)),
-            MboxYield::WantsFcntlLock(path()),
-        );
-        expect(
-            &mut cor,
-            Some(MboxReply::FcntlLock(false)),
-            MboxYield::WantsDotlockRemove(dotlock),
-        );
-        let err = expect_complete(&mut cor, Some(MboxReply::DotlockRemove)).unwrap_err();
+        let steps = [
+            dotlock_create(true),
+            fcntl_lock(false),
+            (Ask::DotlockRemove("inbox.lock".into()), Reply::Done),
+        ];
+        let err = lock(opts, 0, &steps).unwrap_err();
         assert!(matches!(err, MboxLockAcquireError::FcntlBusy(_)));
 
         let opts = MboxLockOptions {
@@ -358,9 +314,7 @@ mod tests {
             skip_dotlock: true,
             ..Default::default()
         };
-        let mut cor = lock(opts);
-        expect(&mut cor, None, MboxYield::WantsFcntlLock(path()));
-        let err = expect_complete(&mut cor, Some(MboxReply::FcntlLock(false))).unwrap_err();
+        let err = lock(opts, 0, &[fcntl_lock(false)]).unwrap_err();
         assert!(matches!(err, MboxLockAcquireError::FcntlBusy(_)));
     }
 
@@ -370,19 +324,12 @@ mod tests {
             skip_dotlock: true,
             ..Default::default()
         };
-        let mut cor = lock(opts);
-        expect(&mut cor, None, MboxYield::WantsFcntlLock(path()));
-        expect(
-            &mut cor,
-            Some(MboxReply::FcntlLock(false)),
-            MboxYield::WantsSleep(100),
-        );
-        expect(
-            &mut cor,
-            Some(MboxReply::Sleep),
-            MboxYield::WantsFcntlLock(path()),
-        );
-        assert!(expect_complete(&mut cor, Some(MboxReply::FcntlLock(true))).is_ok());
+        let steps = [
+            fcntl_lock(false),
+            (Ask::Sleep(RETRY), Reply::Done),
+            fcntl_lock(true),
+        ];
+        assert!(lock(opts, 0, &steps).is_ok());
     }
 
     #[test]
@@ -391,7 +338,7 @@ mod tests {
             timeout_secs: Some(u64::MAX),
             ..Default::default()
         };
-        assert_eq!(lock(opts).max_attempts(), u64::MAX / RETRY_MS);
+        assert_eq!(max_attempts(&opts), u64::MAX / RETRY_MS);
     }
 
     #[test]
@@ -400,29 +347,41 @@ mod tests {
             timeout_secs: Some(0),
             ..Default::default()
         };
-        let mut cor = lock(opts);
-        let dotlock = MboxFsPath::new("inbox.lock");
-        expect(
-            &mut cor,
-            None,
-            MboxYield::WantsDotlockCreate(dotlock.clone()),
-        );
-        expect(
-            &mut cor,
-            Some(MboxReply::DotlockCreate(false)),
-            MboxYield::WantsFileMeta(dotlock),
-        );
-        expect(
-            &mut cor,
-            Some(MboxReply::FileMeta(Some(Default::default()))),
-            MboxYield::WantsTime,
-        );
-        let err =
-            expect_complete(&mut cor, Some(MboxReply::Time { secs: 0, nanos: 0 })).unwrap_err();
+        let steps = [dotlock_create(false), dotlock_meta(0), now(0)];
+        let err = lock(opts, 0, &steps).unwrap_err();
         assert!(matches!(err, MboxLockAcquireError::DotlockBusy(_)));
-        assert!(matches!(
-            expect_complete(&mut cor, None),
-            Err(MboxLockAcquireError::UnexpectedArg(None))
-        ));
+    }
+
+    #[test]
+    fn a_denied_dotlock_names_the_option() {
+        let steps = [(
+            Ask::DotlockCreate("inbox.lock".into()),
+            Reply::Fail(FsError::PermissionDenied),
+        )];
+        let err = lock(Default::default(), 0, &steps).unwrap_err();
+        assert!(matches!(err, MboxLockAcquireError::DotlockDenied(_)));
+        assert!(err.to_string().contains("skip dotlocking"));
+    }
+
+    #[test]
+    fn a_failed_fcntl_lock_releases_the_dotlock_unless_interrupted() {
+        let steps = [
+            dotlock_create(true),
+            (
+                Ask::FcntlLock("inbox".into()),
+                Reply::Fail(FsError::NotFound),
+            ),
+            (Ask::DotlockRemove("inbox.lock".into()), Reply::Done),
+        ];
+        let err = lock(Default::default(), 0, &steps).unwrap_err();
+        assert!(matches!(err, MboxLockAcquireError::Fs(_)));
+
+        let steps = [
+            dotlock_create(true),
+            fcntl_lock(false),
+            (Ask::Sleep(RETRY), Reply::Interrupted),
+        ];
+        let err = lock(Default::default(), 0, &steps).unwrap_err();
+        assert!(matches!(err, MboxLockAcquireError::Interrupted(_)));
     }
 }

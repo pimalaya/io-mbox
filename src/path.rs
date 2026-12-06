@@ -109,14 +109,14 @@ impl AsRef<str> for MboxFsPath {
     }
 }
 
-#[cfg(feature = "client")]
+#[cfg(feature = "std")]
 impl From<std::path::PathBuf> for MboxFsPath {
     fn from(path: std::path::PathBuf) -> Self {
         Self::from(path.as_path())
     }
 }
 
-#[cfg(feature = "client")]
+#[cfg(feature = "std")]
 impl From<&std::path::Path> for MboxFsPath {
     fn from(path: &std::path::Path) -> Self {
         let s = path.to_string_lossy().into_owned();
@@ -126,7 +126,7 @@ impl From<&std::path::Path> for MboxFsPath {
     }
 }
 
-#[cfg(feature = "client")]
+#[cfg(feature = "std")]
 impl AsRef<std::path::Path> for MboxFsPath {
     fn as_ref(&self) -> &std::path::Path {
         std::path::Path::new(&self.0)

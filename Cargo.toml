@@ -3,7 +3,7 @@ name = "io-mbox"
 description = "mbox client library for Rust"
 version = "0.2.0"
 authors = ["Clément DOUIN (soywod) <pimalaya.org@posteo.net>"]
-rust-version = "1.88"
+rust-version = "1.89"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 categories = ["email", "filesystem", "no-std"]
@@ -17,25 +17,31 @@ all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
-default = ["client", "parser", "serde"]
-client = ["dep:libc"]
+default = ["client", "parser", "serde", "std"]
+client = []
+std = ["client", "dep:libc", "dep:pimalaya-stream", "pimalaya-stream/fs", "pimalaya-stream/time"]
 parser = ["dep:mail-parser"]
 serde = ["dep:serde", "mail-parser?/serde"]
 
 [[example]]
 name = "std_list_entries"
 path = "examples/std_list_entries.rs"
-required-features = ["client"]
+required-features = ["std"]
 
 [[test]]
 name = "corpus"
 path = "tests/corpus.rs"
-required-features = ["client"]
+required-features = ["std"]
 
 [[test]]
 name = "integration"
 path = "tests/integration.rs"
-required-features = ["client"]
+required-features = ["std"]
+
+[[test]]
+name = "interop"
+path = "tests/interop.rs"
+required-features = ["std"]
 
 [dev-dependencies]
 env_logger = "0.11"
@@ -43,9 +49,11 @@ mail-parser = "0.11"
 tempfile = "3.20"
 
 [dependencies]
+io-free = { version = "0.1", default-features = false }
 log = { version = "0.4", default-features = false }
 mail-parser = { version = "0.11", default-features = false, optional = true }
 memchr = { version = "2", default-features = false }
+pimalaya-stream = { version = "0.4", default-features = false, optional = true }
 serde = { version = "1", default-features = false, features = ["alloc", "derive"], optional = true }
 sha2 = { version = "0.11", default-features = false }
 thiserror = { version = "2", default-features = false }
@@ -56,7 +64,6 @@ libc = { version = "0.2", optional = true }
 [target.'cfg(unix)'.dev-dependencies]
 libc = "0.2"
 
-[[test]]
-name = "interop"
-path = "tests/interop.rs"
-required-features = ["client"]
+[patch.crates-io]
+io-free = { git = "https://github.com/pimalaya/io-free", branch = "coroutine-v2" }
+pimalaya-stream = { git = "https://github.com/pimalaya/stream", branch = "coroutine-v2" }

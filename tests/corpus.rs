@@ -38,7 +38,7 @@ use std::{
 };
 
 use io_mbox::{
-    client::MboxClient,
+    client::MboxClientStd,
     entry::{MboxEntry, append::MboxEntryAppendItem, update::MboxEntryUpdateEdit},
     flag::{MboxFlag, MboxKeyword},
     format::MboxFormat,
@@ -99,7 +99,7 @@ fn large_file_streams() {
     let one = client_scan(&bytes, 1 << 16, false).len();
 
     let start = Instant::now();
-    let index = client.sync_index("big", None).unwrap().index;
+    let index = client.index_sync_by_name("big", None).unwrap().index;
     println!(
         "synced {} MB in {:?}",
         (bytes.len() * copies) >> 20,
@@ -143,8 +143,8 @@ fn mbox_files(dir: &Path) -> Vec<PathBuf> {
     files
 }
 
-fn client(tmp: &TempDir, content_length: bool) -> MboxClient {
-    let mut client = MboxClient::new(tmp.path());
+fn client(tmp: &TempDir, content_length: bool) -> MboxClientStd {
+    let mut client = MboxClientStd::new(tmp.path());
     client.scanner.content_length = content_length;
     client.lock = MboxLockOptions {
         timeout_secs: Some(1),
@@ -179,11 +179,16 @@ fn check(path: &Path) {
     fs::write(tmp.path().join("orig"), &bytes).unwrap();
     let client = client(&tmp, content_length);
 
-    let index = client.sync_index("orig", None).unwrap().index;
+    let index = client.index_sync_by_name("orig", None).unwrap().index;
     let entries = index.entries.clone();
     let messages: Vec<Vec<u8>> = entries
         .iter()
-        .map(|entry| client.get("orig", entry.clone()).unwrap().contents)
+        .map(|entry| {
+            client
+                .entry_get_by_name("orig", entry.clone())
+                .unwrap()
+                .contents
+        })
         .collect();
 
     // 1. differential against mail-parser
@@ -227,7 +232,7 @@ fn check(path: &Path) {
         })
         .collect();
     let out = client
-        .update("orig", flagged.clone(), Some(index.clone()))
+        .entry_update_by_name("orig", flagged.clone(), Some(index.clone()))
         .unwrap();
     let rewritten = fs::read(tmp.path().join("orig")).unwrap();
     let fresh = client_scan(&rewritten, 1 << 16, content_length);
@@ -260,7 +265,9 @@ fn check(path: &Path) {
             )
         })
         .collect();
-    let out = client.update("orig", restore, Some(out.index)).unwrap();
+    let out = client
+        .entry_update_by_name("orig", restore, Some(out.index))
+        .unwrap();
     let restored = fs::read(tmp.path().join("orig")).unwrap();
     let fresh = client_scan(&restored, 1 << 16, content_length);
     assert_eq!(out.index.entries, fresh, "{name}: index after restore");
@@ -280,7 +287,9 @@ fn check(path: &Path) {
         .step_by(5)
         .map(|entry| (entry.id.clone(), MboxEntryUpdateEdit::Remove))
         .collect();
-    let out = client.update("orig", removed.clone(), None).unwrap();
+    let out = client
+        .entry_update_by_name("orig", removed.clone(), None)
+        .unwrap();
     assert_eq!(out.removed, removed.len(), "{name}: removed count");
     let after = fs::read(tmp.path().join("orig")).unwrap();
     let fresh = client_scan(&after, 1 << 16, content_length);
@@ -297,14 +306,17 @@ fn check(path: &Path) {
             hash(&before.id),
             "{name}: id after removal"
         );
-        let got = client.get("orig", entry.clone()).unwrap().contents;
+        let got = client
+            .entry_get_by_name("orig", entry.clone())
+            .unwrap()
+            .contents;
         assert_eq!(&got, *contents, "{name}: contents after removal");
     }
 
     // 5. append round trip, per write format
     for format in [MboxFormat::MboxO, MboxFormat::MboxRd, MboxFormat::MboxCl2] {
         let target = format!("append-{format}");
-        client.create_mbox(target.as_str()).unwrap();
+        client.mbox_create_by_name(target.as_str()).unwrap();
         let mut writer = client.clone();
         writer.format = format;
         writer.scanner.content_length = format == MboxFormat::MboxCl2;
@@ -320,13 +332,21 @@ fn check(path: &Path) {
             })
             .collect();
         for chunk in items.chunks(100) {
-            writer.append(target.as_str(), chunk.to_vec()).unwrap();
+            writer
+                .entry_append_by_name(target.as_str(), chunk.to_vec())
+                .unwrap();
         }
 
-        let index = writer.sync_index(target.as_str(), None).unwrap().index;
+        let index = writer
+            .index_sync_by_name(target.as_str(), None)
+            .unwrap()
+            .index;
         assert_eq!(index.entries.len(), entries.len(), "{name}: {format} count");
         for ((entry, original), before) in index.entries.iter().zip(&messages).zip(&entries) {
-            let got = writer.get(target.as_str(), entry.clone()).unwrap().contents;
+            let got = writer
+                .entry_get_by_name(target.as_str(), entry.clone())
+                .unwrap()
+                .contents;
             assert_eq!(entry.flags, before.flags, "{name}: {format} flags");
             let sender = if before.sender.is_empty() || before.sender.contains(char::is_whitespace)
             {
@@ -351,9 +371,9 @@ fn check(path: &Path) {
     if entries.len() >= 2 {
         let half = entries[entries.len() / 2].offset as usize;
         fs::write(tmp.path().join("grow"), &bytes[..half]).unwrap();
-        let first = client.sync_index("grow", None).unwrap().index;
+        let first = client.index_sync_by_name("grow", None).unwrap().index;
         fs::write(tmp.path().join("grow"), &bytes).unwrap();
-        let out = client.sync_index("grow", Some(first)).unwrap();
+        let out = client.index_sync_by_name("grow", Some(first)).unwrap();
         assert_eq!(
             out.outcome,
             MboxIndexSyncOutcome::Resumed,

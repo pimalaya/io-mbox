@@ -8,25 +8,24 @@
 //! # Example
 //!
 //! ```rust,no_run
-//! use io_mbox::client::MboxClient;
+//! use io_mbox::client::MboxClientStd;
 //!
-//! let client = MboxClient::new("/path/to/mail");
-//! let index = client.sync_index("archive", None).unwrap().index;
+//! let client = MboxClientStd::new("/path/to/mail");
+//! let index = client.index_sync_by_name("archive", None).unwrap().index;
 //! let entry = index.messages().next().unwrap();
-//! let message = client.get("archive", entry.clone()).unwrap();
+//! let message = client.entry_get_by_name("archive", entry.clone()).unwrap();
 //!
 //! println!("{} bytes", message.contents.len());
 //! ```
 
-use core::mem;
-
 use alloc::{string::String, vec::Vec};
 
+use io_free::{fs::FsFileReadRange, io::Io, vocab::Yields};
 use log::{debug, trace};
 use thiserror::Error;
 
 use crate::{
-    coroutine::*,
+    coroutine::{MboxFsError, file_read},
     entry::{MboxEntry, MboxFullEntry},
     format::MboxFormat,
     index::sync::CHUNK_SIZE,
@@ -34,18 +33,18 @@ use crate::{
     scan::{MboxScanner, MboxScannerOptions},
 };
 
-/// Failure causes of a [`MboxEntryGet`] step.
+/// Failure causes of [`mbox_entry_get`].
 #[derive(Clone, Debug, Error)]
 pub enum MboxEntryGetError {
-    /// A reply arrived that does not match the awaited step.
-    #[error("Mbox message get failed: unexpected arg {0:?}")]
-    UnexpectedArg(Option<MboxReply>),
     /// The file no longer holds the message where the entry says.
     #[error("Mbox message get failed: message {0} moved, sync the index and retry")]
     Stale(String),
+    /// A filesystem request failed.
+    #[error(transparent)]
+    Fs(#[from] MboxFsError),
 }
 
-/// Options of a [`MboxEntryGet`].
+/// Options of [`mbox_entry_get`].
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct MboxEntryGetOptions {
     /// Quoting to undo, mboxrd when unset.
@@ -56,102 +55,75 @@ pub struct MboxEntryGetOptions {
     pub chunk_size: Option<usize>,
 }
 
-/// Reads the message of an entry, checks it still is the same message,
-/// and unquotes it.
-#[derive(Debug)]
-pub struct MboxEntryGet {
-    path: MboxFsPath,
-    entry: MboxEntry,
-    opts: MboxEntryGetOptions,
-    bytes: Vec<u8>,
-}
+/// Reads the message of `entry` from the mbox at `path`, checks it still
+/// is the same message, and unquotes it.
+pub async fn mbox_entry_get<V: Yields<FsFileReadRange>>(
+    io: Io<V>,
+    path: &MboxFsPath,
+    entry: &MboxEntry,
+    opts: &MboxEntryGetOptions,
+) -> Result<MboxFullEntry, MboxEntryGetError> {
+    let stale = || MboxEntryGetError::Stale(entry.id.clone());
+    let total = entry.end() - entry.offset;
+    let chunk_size = opts.chunk_size.unwrap_or(CHUNK_SIZE).max(1) as u64;
+    let mut bytes = Vec::with_capacity(total as usize);
 
-impl MboxEntryGet {
-    /// Builds a coroutine reading `entry` from the mbox at `path`.
-    pub fn new(path: MboxFsPath, entry: MboxEntry, opts: MboxEntryGetOptions) -> Self {
-        let bytes = Vec::with_capacity((entry.end() - entry.offset) as usize);
-        Self {
-            path,
-            entry,
-            opts,
-            bytes,
+    if total == 0 {
+        return Err(stale());
+    }
+
+    while (bytes.len() as u64) < total {
+        let offset = entry.offset + bytes.len() as u64;
+        let len = chunk_size.min(entry.end() - offset) as usize;
+        let chunk = file_read(io, path, offset, len).await?;
+
+        if chunk.is_empty() {
+            return Err(stale());
         }
+
+        bytes.extend(chunk);
+        bytes.truncate(total as usize);
     }
 
-    fn read(&self) -> MboxCoroutineState<MboxYield, <Self as MboxCoroutine>::Return> {
-        let offset = self.entry.offset + self.bytes.len() as u64;
-        let remaining = self.entry.end() - offset;
-        let len = (self.opts.chunk_size.unwrap_or(CHUNK_SIZE).max(1) as u64).min(remaining);
-        MboxCoroutineState::Yielded(MboxYield::WantsFileRead {
-            path: self.path.clone(),
-            offset,
-            len: len as usize,
-        })
+    let mut scanner = MboxScanner::new(entry.offset, opts.scanner.clone());
+    let mut entries = scanner.feed(&bytes);
+
+    if bytes.ends_with(b"\n") {
+        entries.extend(scanner.feed(b"\n"));
     }
 
-    fn check(&mut self) -> MboxCoroutineState<MboxYield, <Self as MboxCoroutine>::Return> {
-        let stale = MboxEntryGetError::Stale(self.entry.id.clone());
+    entries.extend(scanner.finish());
 
-        let mut scanner = MboxScanner::new(self.entry.offset, self.opts.scanner.clone());
-        let mut entries = scanner.feed(&self.bytes);
-        // NOTE: the range stops before the separator, so a blank line
-        // ending it is content: a synthetic separator keeps it so.
-        if self.bytes.ends_with(b"\n") {
-            entries.extend(scanner.feed(b"\n"));
-        }
-        entries.extend(scanner.finish());
+    let hash = entry.id.split('-').next().unwrap_or_default();
+    let fresh = match entries.as_slice() {
+        [fresh] if fresh.id == hash && fresh.len == entry.len => fresh,
+        _ => return Err(stale()),
+    };
 
-        let hash = self.entry.id.split('-').next().unwrap_or_default();
-        let fresh = match entries.as_slice() {
-            [fresh] if fresh.id == hash && fresh.len == self.entry.len => fresh,
-            _ => return MboxCoroutineState::Complete(Err(stale)),
-        };
+    let skip = (fresh.message_offset - fresh.offset) as usize;
+    let contents = opts.format.unescape(&bytes[skip..]);
 
-        let skip = (fresh.message_offset - fresh.offset) as usize;
-        let contents = self.opts.format.unescape(&self.bytes[skip..]);
+    let entry = MboxEntry {
+        flags: fresh.flags.clone(),
+        ..entry.clone()
+    };
 
-        let mut entry = mem::take(&mut self.entry);
-        entry.flags = fresh.flags.clone();
-        debug!("got mbox message");
-        trace!("id: {}", entry.id);
-
-        MboxCoroutineState::Complete(Ok(MboxFullEntry { entry, contents }))
-    }
-}
-
-impl MboxCoroutine for MboxEntryGet {
-    type Yield = MboxYield;
-    type Return = Result<MboxFullEntry, MboxEntryGetError>;
-
-    fn resume(&mut self, arg: Option<MboxReply>) -> MboxCoroutineState<Self::Yield, Self::Return> {
-        let total = self.entry.end() - self.entry.offset;
-
-        match arg {
-            None if self.bytes.is_empty() && total > 0 => self.read(),
-            None if total == 0 => self.check(),
-            Some(MboxReply::FileRead(bytes)) => {
-                if bytes.is_empty() {
-                    let err = MboxEntryGetError::Stale(self.entry.id.clone());
-                    return MboxCoroutineState::Complete(Err(err));
-                }
-                self.bytes.extend(bytes);
-                self.bytes.truncate(total as usize);
-                if (self.bytes.len() as u64) < total {
-                    self.read()
-                } else {
-                    self.check()
-                }
-            }
-            arg => MboxCoroutineState::Complete(Err(MboxEntryGetError::UnexpectedArg(arg))),
-        }
-    }
+    debug!("got mbox message");
+    trace!("id: {}", entry.id);
+    Ok(MboxFullEntry { entry, contents })
 }
 
 #[cfg(test)]
 mod tests {
     use alloc::{string::String, vec::Vec};
 
-    use crate::{coroutine::*, entry::get::*, flag::MboxFlag, path::MboxFsPath, scan::MboxScanner};
+    use crate::{
+        coroutine::script::{IO, Reply, host},
+        entry::get::*,
+        flag::MboxFlag,
+        path::MboxFsPath,
+        scan::MboxScanner,
+    };
 
     const MBOX: &[u8] = b"From a@b Mon Jan  1 00:00:00 2024\nSubject: one\n\n>From here\n\nFrom c@d Mon Jan  1 00:00:00 2024\nSubject: two\nStatus: R\n\nbody\n";
 
@@ -171,19 +143,12 @@ mod tests {
             chunk_size: Some(chunk),
             ..Default::default()
         };
-        let mut cor = MboxEntryGet::new(MboxFsPath::new("mbox"), entry, opts);
-        let mut arg = None;
-        loop {
-            match cor.resume(arg.take()) {
-                MboxCoroutineState::Complete(result) => return result,
-                MboxCoroutineState::Yielded(MboxYield::WantsFileRead { offset, len, .. }) => {
-                    let start = (offset as usize).min(file.len());
-                    let end = (start + len).min(file.len());
-                    arg = Some(MboxReply::FileRead(file[start..end].to_vec()));
-                }
-                state => panic!("unexpected {state:?}"),
-            }
-        }
+        let path = MboxFsPath::new("mbox");
+        let mut memfs = crate::coroutine::script::MemFs::default();
+        memfs.files.insert("mbox".into(), file.to_vec());
+        host(mbox_entry_get(IO, &path, &entry, &opts), |ask| {
+            memfs.answer(ask)
+        })
     }
 
     #[test]
@@ -226,17 +191,16 @@ mod tests {
 
     #[test]
     fn empty_entries_and_bad_replies() {
-        let mut cor =
-            MboxEntryGet::new(MboxFsPath::new("x"), Default::default(), Default::default());
-        assert!(matches!(
-            cor.resume(None),
-            MboxCoroutineState::Complete(Err(MboxEntryGetError::Stale(_)))
-        ));
+        let path = MboxFsPath::new("x");
+        let entry = MboxEntry::default();
+        let opts = MboxEntryGetOptions::default();
+        let get = mbox_entry_get(IO, &path, &entry, &opts);
+        let result = host(get, |ask| panic!("unexpected {ask:?}"));
+        assert!(matches!(result, Err(MboxEntryGetError::Stale(_))));
+
         let entry = entries(MBOX).remove(0);
-        let mut cor = MboxEntryGet::new(MboxFsPath::new("x"), entry, Default::default());
-        assert!(matches!(
-            cor.resume(Some(MboxReply::Sleep)),
-            MboxCoroutineState::Complete(Err(MboxEntryGetError::UnexpectedArg(_)))
-        ));
+        let get = mbox_entry_get(IO, &path, &entry, &opts);
+        let result = host(get, |_| Reply::not_found());
+        assert!(matches!(result, Err(MboxEntryGetError::Fs(err)) if err.path.as_str() == "x"));
     }
 }

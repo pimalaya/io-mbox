@@ -6,7 +6,7 @@
 
 use std::{env, path::Path};
 
-use io_mbox::client::MboxClient;
+use io_mbox::client::MboxClientStd;
 
 fn main() {
     let _ = env_logger::try_init();
@@ -16,11 +16,16 @@ fn main() {
     let root = path.parent().unwrap_or(Path::new("."));
     let name = path.file_name().expect("mbox file name").to_string_lossy();
 
-    let client = MboxClient::new(root);
-    let index = client.sync_index(name.as_ref(), None).unwrap().index;
+    let client = MboxClientStd::new(root);
+    let index = client
+        .index_sync_by_name(name.as_ref(), None)
+        .unwrap()
+        .index;
 
     for entry in index.messages() {
-        let message = client.get(name.as_ref(), entry.clone()).unwrap();
+        let message = client
+            .entry_get_by_name(name.as_ref(), entry.clone())
+            .unwrap();
         let subject = message
             .parsed()
             .and_then(|m| m.subject().map(String::from))

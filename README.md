@@ -2,10 +2,11 @@
 
 mbox client library for Rust
 
-This library is composed of 2 feature-gated layers:
+This library is composed of 3 feature-gated layers:
 
-- Low-level **I/O-free** coroutines: no_std-compatible state machines containing the whole mbox logic, usable anywhere
-- Mid-level **std client**: a standard, blocking client driving the coroutines against the local filesystem
+- Low-level **I/O-free** coroutines: no_std `async fn` coroutines on [io-free](https://github.com/pimalaya/io-free) containing the whole mbox logic, usable anywhere
+- Mid-level **client traits**: `MboxClient` and `MboxClientAsync`, every operation over one `run` method an application implements on its own host
+- High-level **std client**: `MboxClientStd`, a standard, blocking client driving the coroutines against the local filesystem
 
 ## Table of contents
 

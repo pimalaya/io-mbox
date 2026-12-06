@@ -983,7 +983,7 @@ body two
         assert_eq!(scanner.finish().len(), 1);
     }
 
-    #[cfg(feature = "client")]
+    #[cfg(feature = "std")]
     #[test]
     fn nested_content_lengths_fit_a_small_stack() {
         let run = || {

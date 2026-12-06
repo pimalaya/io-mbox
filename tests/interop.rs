@@ -10,7 +10,7 @@
 use std::{collections::BTreeMap, fs, process::Command};
 
 use io_mbox::{
-    client::MboxClient,
+    client::MboxClientStd,
     entry::{append::MboxEntryAppendItem, update::MboxEntryUpdateEdit},
     flag::{MboxFlag, MboxFlags},
 };
@@ -20,7 +20,7 @@ use tempfile::tempdir;
 #[ignore = "needs formail and GNU mail on the PATH"]
 fn formail_and_mail_read_what_io_mbox_writes() {
     let tmp = tempdir().unwrap();
-    let mut client = MboxClient::new(tmp.path());
+    let mut client = MboxClientStd::new(tmp.path());
     client.temp_dir = Some(tmp.path().to_path_buf());
     fs::write(tmp.path().join("box"), b"").unwrap();
 
@@ -39,7 +39,7 @@ fn formail_and_mail_read_what_io_mbox_writes() {
             }
         })
         .collect();
-    let entries = client.append("box", items).unwrap();
+    let entries = client.entry_append_by_name("box", items).unwrap();
 
     let edits = BTreeMap::from([
         (entries[0].id.clone(), MboxEntryUpdateEdit::Remove),
@@ -56,7 +56,7 @@ fn formail_and_mail_read_what_io_mbox_writes() {
             MboxEntryUpdateEdit::Flags(MboxFlags::from_iter([MboxFlag::Old])),
         ),
     ]);
-    client.update("box", edits, None).unwrap();
+    client.entry_update_by_name("box", edits, None).unwrap();
     let path = tmp.path().join("box");
 
     let out = Command::new("sh")
