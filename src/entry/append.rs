@@ -67,8 +67,8 @@ pub enum MboxEntryAppendError {
     /// The message at this index would not read back as one message.
     Unreadable(usize),
     /// Another program renamed, removed or replaced the mbox while it was
-    /// locked, as only a `std` build tells: the request that found it out
-    /// wrote nothing, and the append stopped there.
+    /// locked: the request that found it out wrote nothing, and the append
+    /// stopped there.
     Replaced(MboxFsPath),
     /// The locks could not be taken.
     Lock(MboxLockAcquireError),
@@ -639,6 +639,46 @@ From MAILER-DAEMON Thu Jan  1 00:00:00 1970\nSubject: y\n\nno newline\n\n"
         ];
         let result = script(append(&opts), &steps);
         assert!(matches!(result, Err(MboxEntryAppendError::Fs(_))));
+    }
+
+    /// The host says the mbox was replaced behind the locks with io-free's
+    /// own variant, no std error behind it.
+    #[test]
+    fn a_write_refused_as_replaced_reports_the_mbox_replaced() {
+        let before = b"From a@b Mon Jan  1 00:00:00 2024\n\nx\n\n";
+        let mut fs = MemFs::mbox(before);
+        let path = MboxFsPath::new("mbox");
+        let items = [item(b"Subject: x\n\nbody\n")];
+        let opts = MboxEntryAppendOptions::default();
+        let append = mbox_entry_append(IO, &path, &items, &opts, Duration::ZERO);
+        let mut refused = false;
+        let mut after = Vec::new();
+
+        let result = host(append, |ask| match ask {
+            Ask::WriteRange { .. } => {
+                refused = true;
+                Reply::Fail(FsError::Replaced)
+            }
+            ask => {
+                if refused {
+                    after.push(ask.clone());
+                }
+                fs.answer(ask)
+            }
+        });
+
+        assert!(
+            matches!(&result, Err(MboxEntryAppendError::Replaced(mbox)) if *mbox == path),
+            "{result:?}"
+        );
+        assert_eq!(fs.bytes(), before);
+        assert_eq!(
+            after,
+            [
+                Ask::FcntlUnlock("mbox".into()),
+                Ask::DotlockRemove("mbox.lock".into()),
+            ]
+        );
     }
 
     #[test]

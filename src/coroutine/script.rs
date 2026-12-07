@@ -12,7 +12,7 @@ use alloc::{
 };
 
 use io_free::{
-    buffer::ReadBuffer,
+    buffer::ReadBufferNone,
     fs::{
         FsDirCreate, FsDirEntry, FsDirRead, FsDirRemove, FsDirRemoveParams, FsDirSync, FsError,
         FsFileRead, FsFileReadRange, FsFileReadRangeParams, FsFileRemove, FsFileSync,
@@ -131,7 +131,7 @@ impl Reply {
 /// Runs `coroutine` over [`Mbox`], each request answered by `answer`.
 pub(crate) fn host<F: Future>(coroutine: F, mut answer: impl FnMut(Ask) -> Reply) -> F::Output {
     let coroutine = pin!(coroutine);
-    let mut buffer = ReadBuffer::new(16, 16);
+    let mut buffer = ReadBufferNone::default();
     let mut pump = Pump::<Mbox, _, _>::new(coroutine, &mut buffer);
 
     loop {
@@ -175,7 +175,7 @@ pub(crate) fn script<F: Future>(coroutine: F, steps: &[(Ask, Reply)]) -> F::Outp
     output
 }
 
-type Answer<'a, 'b> = io_free::pump::Answer<'a, Mbox, &'b mut ReadBuffer>;
+type Answer<'a, 'b> = io_free::pump::Answer<'a, Mbox, &'b mut ReadBufferNone>;
 
 fn unit(reply: Reply) -> Result<(), FsError> {
     match reply {

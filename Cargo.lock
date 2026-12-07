@@ -379,7 +379,7 @@ dependencies = [
 [[package]]
 name = "io-free"
 version = "0.1.0"
-source = "git+https://github.com/pimalaya/io-free?branch=coroutine-v2#45a7cce00721c6bb0670a8a009aa20c6e9727c3c"
+source = "git+https://github.com/pimalaya/io-free?branch=coroutine-v2#840cad1d32474b0dc03031ea3513a40468492d3c"
 
 [[package]]
 name = "io-mbox"
@@ -501,7 +501,7 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 [[package]]
 name = "pimalaya-stream"
 version = "0.4.1"
-source = "git+https://github.com/pimalaya/stream?branch=coroutine-v2#f204308a3926049ab7270cb907726f9ce1cee745"
+source = "git+https://github.com/pimalaya/stream?branch=coroutine-v2#89f78700bbccf118834f3fb1fb939bd967e7eb91"
 dependencies = [
  "anyhow",
  "io-free",

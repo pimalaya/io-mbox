@@ -44,7 +44,7 @@ use std::{
 use io_free::io::Io;
 #[cfg(feature = "std")]
 use io_free::{
-    buffer::ReadBuffer,
+    buffer::ReadBufferNone,
     pump::{Pump, PumpState},
 };
 #[cfg(feature = "std")]
@@ -790,7 +790,7 @@ fn pump<T, E>(coroutine: Pin<&mut dyn Future<Output = Result<T, E>>>) -> Result<
     let mut fs = FsHost::new();
     let mut locks = MboxLockHost::new();
     let time = TimeHost::new();
-    let mut buffer = ReadBuffer::new(PUMP_BUFFER_SIZE, PUMP_BUFFER_SIZE);
+    let mut buffer = ReadBufferNone::default();
     let mut pump = Pump::<Mbox, _, _>::new(coroutine, &mut buffer);
 
     let output = loop {
@@ -811,10 +811,6 @@ fn pump<T, E>(coroutine: Pin<&mut dyn Future<Output = Result<T, E>>>) -> Result<
 
     output
 }
-
-/// The size of the read buffer a pump needs, which no mbox request uses.
-#[cfg(feature = "std")]
-const PUMP_BUFFER_SIZE: usize = 16;
 
 /// The wall clock, the time since the Unix epoch.
 #[cfg(feature = "std")]
@@ -862,7 +858,7 @@ mod tests {
     };
 
     use io_free::{
-        buffer::ReadBuffer,
+        buffer::ReadBufferNone,
         fs::{FsError, FsFileReadRange, FsYield},
         pump::{Pump, PumpState},
         vocab::Yields,
@@ -913,7 +909,7 @@ mod tests {
         let mut fs = FsHost::new();
         let mut locks = MboxLockHost::new();
         let time = TimeHost::new();
-        let mut buffer = ReadBuffer::new(16, 16);
+        let mut buffer = ReadBufferNone::default();
         let mut pump = Pump::<Mbox, _, _>::new(coroutine, &mut buffer);
         let mut temp = None;
 
@@ -1122,7 +1118,7 @@ body four
     ) -> F::Output {
         let coroutine = pin!(coroutine);
         let time = TimeHost::new();
-        let mut buffer = ReadBuffer::new(16, 16);
+        let mut buffer = ReadBufferNone::default();
         let mut pump = Pump::<Mbox, _, _>::new(coroutine, &mut buffer);
 
         loop {

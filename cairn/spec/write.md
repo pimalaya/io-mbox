@@ -68,9 +68,9 @@ The host SHALL report a symbolic link to a directory as such in a directory read
 
 ### Requirement: A write never reaches a file its locks do not cover
 
-A write SHALL stop at the first request the host refuses because the mbox's path no longer leads to the file it locked (pimalaya-stream's `FsHost` answers `FsError::Failed` of kind `io::ErrorKind::StaleNetworkFileHandle`, the request writing nothing), write nothing more, release its locks, and fail as the mbox replaced (`MboxEntryAppendError::Replaced`, `MboxEntryUpdateError::Replaced`). A rewrite SHALL keep and name its temporary file exactly when the copy back wrote to the mbox, a write refused so counting as no write.
+A write SHALL stop at the first request the host refuses because the mbox's path no longer leads to the file it locked (the host answers `FsError::Replaced`, as pimalaya-stream's `FsHost` does, the request writing nothing), write nothing more, release its locks, and fail as the mbox replaced (`MboxEntryAppendError::Replaced`, `MboxEntryUpdateError::Replaced`). A rewrite SHALL keep and name its temporary file exactly when the copy back wrote to the mbox, a write refused so counting as no write.
 
-Telling that refusal apart is std-only: io-free's `FsError` has no host-neutral variant for it, and the `io::Error` kind is readable only in a build with the `std` feature. A build without it (an io-free host on `client` alone) still stops at the refused request, writes nothing more and releases its locks, the host refusing the write being what keeps the file untouched, but fails with the filesystem error itself, and a rewrite whose copy back was refused at its first write keeps and names its temporary file as if that write had landed.
+The refusal SHALL be told apart by that variant alone, which carries no std error: a build without the `std` feature (an io-free host on `client` alone) fails as the mbox replaced as a build with it does, and a rewrite whose copy back was refused at its first write removes its temporary file.
 
 #### Scenario: A compaction during a locked rewrite
 
@@ -83,3 +83,9 @@ Telling that refusal apart is std-only: io-free's `FsError` has no host-neutral 
 - GIVEN a rewrite whose copy back wrote its first chunk, and another program renaming a new file over the mbox
 - WHEN the copy back writes its next chunk
 - THEN the write is refused, the rewrite fails with `Interrupted` naming its temporary file, its source the mbox replaced, and the new file stays whole
+
+#### Scenario: A host without std refusing the copy back
+
+- GIVEN a build without the `std` feature, and a host answering `FsError::Replaced` to the first write of a rewrite's copy back
+- WHEN the rewrite runs
+- THEN it fails as the mbox replaced, its temporary file removed, and the mbox untouched

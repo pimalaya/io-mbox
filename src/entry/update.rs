@@ -24,9 +24,9 @@
 //!
 //! A host refusing a request because another program replaced the mbox
 //! behind the locks (pimalaya-stream's `FsHost` does) stops the rewrite:
-//! nothing more is written, the locks are released, and a `std` build
-//! fails as [`MboxEntryUpdateError::Replaced`], the temporary file kept
-//! exactly when the copy back wrote.
+//! nothing more is written, the locks are released, and the rewrite fails
+//! as [`MboxEntryUpdateError::Replaced`], the temporary file kept exactly
+//! when the copy back wrote.
 //!
 //! A sync that resumes or reuses the index does not see a rewrite in
 //! place. So unless the sync scanned the whole file, every message to
@@ -109,8 +109,8 @@ pub enum MboxEntryUpdateError {
     /// The file no longer holds the message where the index says.
     Stale(String),
     /// Another program renamed, removed or replaced the mbox while it was
-    /// locked, as only a `std` build tells: the request that found it out
-    /// wrote nothing, and the rewrite stopped there.
+    /// locked: the request that found it out wrote nothing, and the rewrite
+    /// stopped there.
     Replaced(MboxFsPath),
     /// The locks could not be taken.
     Lock(MboxLockAcquireError),
@@ -1497,6 +1497,35 @@ body three
                 MboxRangeCopyError::ShortRead { .. }
             ))
         ));
+        assert_eq!(fs.files.len(), 1, "temp file removed");
+        assert_eq!(fs.mbox(), MBOX);
+    }
+
+    /// The host says the mbox was replaced behind the locks with io-free's
+    /// own variant, no std error behind it: a write refused so wrote
+    /// nothing, and the temporary file is not kept.
+    #[test]
+    fn a_copy_back_refused_as_replaced_reports_the_mbox_replaced() {
+        let mut fs = memfs(MBOX);
+        let entries = scan(MBOX);
+        let edits = BTreeMap::from([(entries[0].id.clone(), MboxEntryUpdateEdit::Remove)]);
+        let opts = MboxEntryUpdateOptions {
+            lock: unlocked(),
+            chunk_size: Some(8),
+            ..Default::default()
+        };
+        let path = MboxFsPath::new("mbox");
+        let update = mbox_entry_update(IO, &path, &edits, None, &opts, Duration::ZERO);
+
+        let result = host(update, |ask| match ask {
+            Ask::WriteRange { path, .. } if path == "mbox" => Reply::Fail(FsError::Replaced),
+            ask => fs.answer(ask),
+        });
+
+        assert!(
+            matches!(&result, Err(MboxEntryUpdateError::Replaced(mbox)) if *mbox == path),
+            "{result:?}"
+        );
         assert_eq!(fs.files.len(), 1, "temp file removed");
         assert_eq!(fs.mbox(), MBOX);
     }

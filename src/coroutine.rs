@@ -169,24 +169,11 @@ pub(crate) fn interrupted(err: &(dyn Error + 'static)) -> bool {
 /// longer leads to the file it holds locked: another program renamed,
 /// removed or replaced the mbox behind the locks.
 ///
-/// pimalaya-stream's `FsHost` answers so a request on the path a file was
-/// held at, as [`FsError::Failed`] with an `io::Error` of kind
-/// `StaleNetworkFileHandle` (`ESTALE`), the request writing nothing.
-/// io-free's `FsError` has no host-neutral variant for it, so only a build
-/// with the `std` feature tells it: without, the write still stops there,
-/// failing with the filesystem error itself.
+/// A host holding the mbox open for its locks answers so a request on the
+/// path it was held at, as [`FsError::Replaced`], the request writing
+/// nothing.
 pub(crate) fn replaced(err: &FsError) -> bool {
-    #[cfg(feature = "std")]
-    if let FsError::Failed(err) = err {
-        let err: &(dyn Error + 'static) = &**err;
-        let kind = err.downcast_ref::<std::io::Error>().map(|err| err.kind());
-        return kind == Some(std::io::ErrorKind::StaleNetworkFileHandle);
-    }
-
-    #[cfg(not(feature = "std"))]
-    let _ = err;
-
-    false
+    matches!(err, FsError::Replaced)
 }
 
 /// Whether `err` is a request on the mbox at `path` that found it replaced
