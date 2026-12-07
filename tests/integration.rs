@@ -1,3 +1,5 @@
+//! # Integration
+//!
 //! End-to-end flow of the std client against a temporary directory:
 //!
 //! ```text
@@ -19,7 +21,7 @@ use std::{
 };
 
 use io_mbox::{
-    client::{MboxClientError, MboxClientStd},
+    client::{error::MboxClientError, std::MboxClientStd},
     entry::append::MboxEntryAppendError,
     entry::{append::MboxEntryAppendItem, update::MboxEntryUpdateEdit},
     flag::{MboxFlag, MboxFlags, MboxKeyword},

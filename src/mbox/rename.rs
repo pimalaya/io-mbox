@@ -1,3 +1,5 @@
+//! # Mbox rename
+//!
 //! I/O-free coroutine renaming an mbox file.
 //!
 //! Only the file moves: in the Thunderbird layout, the `.sbd` directory
@@ -76,64 +78,4 @@ pub async fn mbox_rename<V: FsIo>(
 
     file_remove(io, &from.with_suffix(MSF)).await?;
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use crate::{
-        coroutine::script::{Ask, IO, Reply, script},
-        mbox::rename::*,
-        path::MboxFsPath,
-    };
-
-    fn rename(from: &str, to: &str, steps: &[(Ask, Reply)]) -> Result<(), MboxRenameError> {
-        let (from, to) = (MboxFsPath::new(from), MboxFsPath::new(to));
-        script(mbox_rename(IO, &from, &to), steps)
-    }
-
-    #[test]
-    fn renames_into_a_new_parent() {
-        let steps = [
-            (Ask::meta("a"), Reply::meta(0)),
-            (Ask::meta("b"), Reply::not_found()),
-            (
-                Ask::Rename {
-                    from: "a".into(),
-                    to: "b".into(),
-                },
-                Reply::Done,
-            ),
-            (Ask::Remove("a.msf".into()), Reply::Done),
-        ];
-        rename("a", "b", &steps).unwrap();
-
-        let steps = [
-            (Ask::meta("a"), Reply::meta(0)),
-            (Ask::meta("d/b"), Reply::not_found()),
-            (Ask::DirCreate("d".into()), Reply::Done),
-            (
-                Ask::Rename {
-                    from: "a".into(),
-                    to: "d/b".into(),
-                },
-                Reply::Done,
-            ),
-            (Ask::Remove("a.msf".into()), Reply::not_found()),
-        ];
-        rename("a", "d/b", &steps).unwrap();
-    }
-
-    #[test]
-    fn refuses_missing_sources_and_existing_targets() {
-        let steps = [(Ask::meta("a"), Reply::not_found())];
-        let result = rename("a", "b", &steps);
-        assert!(matches!(result, Err(MboxRenameError::NotFound(_))));
-
-        let steps = [
-            (Ask::meta("a"), Reply::meta(0)),
-            (Ask::meta("b"), Reply::meta(0)),
-        ];
-        let result = rename("a", "b", &steps);
-        assert!(matches!(result, Err(MboxRenameError::AlreadyExists(_))));
-    }
 }

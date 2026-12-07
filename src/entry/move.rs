@@ -1,3 +1,5 @@
+//! # Entry move
+//!
 //! I/O-free coroutine moving messages from one mbox to another.
 //!
 //! A move is a [`mbox_entry_copy`](crate::entry::copy::mbox_entry_copy)
@@ -37,6 +39,32 @@ pub enum MboxEntryMoveError {
     Update(MboxEntryUpdateError),
 }
 
+impl MboxEntryMoveError {
+    /// The lock error this move failed with, if any.
+    pub fn lock(&self) -> Option<&MboxLockAcquireError> {
+        match self {
+            Self::Copy(err) => err.lock(),
+            Self::Update(err) => err.lock(),
+        }
+    }
+
+    /// The mbox this move found replaced behind its locks, if any.
+    pub fn mbox_replaced(&self) -> Option<&MboxFsPath> {
+        match self {
+            Self::Copy(err) => err.mbox_replaced(),
+            Self::Update(err) => err.mbox_replaced(),
+        }
+    }
+
+    /// The mbox this move found changing on every pass of its sync, if any.
+    pub fn mbox_changing(&self) -> Option<&MboxFsPath> {
+        match self {
+            Self::Update(err) => err.mbox_changing(),
+            Self::Copy(_) => None,
+        }
+    }
+}
+
 impl fmt::Display for MboxEntryMoveError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -64,32 +92,6 @@ impl From<MboxEntryCopyError> for MboxEntryMoveError {
 impl From<MboxEntryUpdateError> for MboxEntryMoveError {
     fn from(err: MboxEntryUpdateError) -> Self {
         Self::Update(err)
-    }
-}
-
-impl MboxEntryMoveError {
-    /// The lock error this move failed with, if any.
-    pub fn lock(&self) -> Option<&MboxLockAcquireError> {
-        match self {
-            Self::Copy(err) => err.lock(),
-            Self::Update(err) => err.lock(),
-        }
-    }
-
-    /// The mbox this move found replaced behind its locks, if any.
-    pub fn mbox_replaced(&self) -> Option<&MboxFsPath> {
-        match self {
-            Self::Copy(err) => err.mbox_replaced(),
-            Self::Update(err) => err.mbox_replaced(),
-        }
-    }
-
-    /// The mbox this move found changing on every pass of its sync, if any.
-    pub fn mbox_changing(&self) -> Option<&MboxFsPath> {
-        match self {
-            Self::Update(err) => err.mbox_changing(),
-            Self::Copy(_) => None,
-        }
     }
 }
 
@@ -162,77 +164,4 @@ pub async fn mbox_entry_move<V: MboxWriteIo>(
         entries: moved,
         index: output.index,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use core::time::Duration;
-
-    use alloc::vec::Vec;
-
-    use io_free::fs::{FsKind, FsMeta};
-
-    use crate::{
-        coroutine::script::{Ask, IO, MemFs, Reply, host},
-        entry::r#move::*,
-        lock::MboxLockOptions,
-        path::MboxFsPath,
-        scan::MboxScanner,
-    };
-
-    const SRC: &[u8] =
-        b"From a@b Mon Jan  1 00:00:00 2024\n\nx\n\nFrom c@d Mon Jan  1 00:00:00 2024\n\ny\n";
-
-    /// A move given the wall clock 1000 s whose copy takes 400 s by the
-    /// host's monotonic clock meets the dotlock of its source, last touched
-    /// at 900 s: 500 s old by then, past the 300 s stale age, it is broken.
-    #[test]
-    fn the_wall_clock_counts_from_the_start_of_the_coroutine() {
-        let mut fs = MemFs::default();
-        fs.files.insert("src".into(), SRC.to_vec());
-        fs.files.insert("dst".into(), Vec::new());
-
-        let mut scanner = MboxScanner::new(0, Default::default());
-        let mut entries = scanner.feed(SRC);
-        entries.extend(scanner.finish());
-
-        let opts = MboxEntryMoveOptions {
-            lock: MboxLockOptions {
-                timeout_secs: Some(0),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let (src, dst) = (MboxFsPath::new("src"), MboxFsPath::new("dst"));
-        let now = Duration::from_secs(1000);
-        let r#move = mbox_entry_move(IO, &src, &dst, &entries[..1], None, &opts, now);
-
-        let mut monotonic = Duration::ZERO;
-        let mut dotlock = true;
-
-        let output = host(r#move, |ask| match ask {
-            Ask::Now => Reply::Now(monotonic),
-            Ask::WriteRange { ref path, .. } if path == "dst" => {
-                monotonic += Duration::from_secs(400);
-                fs.answer(ask)
-            }
-            Ask::DotlockCreate(ref path) if path == "src.lock" && dotlock => Reply::Bool(false),
-            Ask::Meta(ref path) if path == "src.lock" => Reply::Meta(FsMeta {
-                kind: FsKind::File,
-                len: 0,
-                modified: Some(Duration::from_secs(900)),
-                inode: 0,
-            }),
-            Ask::Remove(ref path) if path == "src.lock" => {
-                dotlock = false;
-                Reply::Done
-            }
-            ask => fs.answer(ask),
-        });
-
-        let output = output.unwrap();
-        assert!(!dotlock, "the stale dotlock was broken");
-        assert_eq!(output.entries.len(), 1);
-        assert_eq!(fs.files["src"], SRC[entries[1].offset as usize..]);
-    }
 }

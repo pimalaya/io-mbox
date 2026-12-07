@@ -1,3 +1,5 @@
+//! # Mbox create
+//!
 //! I/O-free coroutine creating an empty mbox file.
 
 use core::{error::Error, fmt};
@@ -70,49 +72,5 @@ where
         }
         Err(FsError::AlreadyExists) => Err(MboxCreateError::AlreadyExists(path.clone())),
         Err(err) => Err(MboxFsError::new(path, err).into()),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use alloc::vec::Vec;
-
-    use io_free::fs::{FsError, FsFileWriteMode};
-
-    use crate::{
-        coroutine::script::{Ask, IO, Reply, script},
-        mbox::create::*,
-        path::MboxFsPath,
-    };
-
-    fn create_file(path: &str) -> Ask {
-        Ask::FileWrite {
-            path: path.into(),
-            bytes: Vec::new(),
-            mode: FsFileWriteMode::CreateNew,
-            private: false,
-        }
-    }
-
-    #[test]
-    fn creates_parent_then_file() {
-        let path = MboxFsPath::new("root/a");
-        let steps = [
-            (Ask::DirCreate("root".into()), Reply::Done),
-            (create_file("root/a"), Reply::Done),
-        ];
-        script(mbox_create(IO, &path), &steps).unwrap();
-    }
-
-    #[test]
-    fn refuses_existing_files() {
-        let path = MboxFsPath::new("a");
-        let steps = [(create_file("a"), Reply::Fail(FsError::AlreadyExists))];
-        let result = script(mbox_create(IO, &path), &steps);
-        assert!(matches!(result, Err(MboxCreateError::AlreadyExists(_))));
-
-        let steps = [(create_file("a"), Reply::Fail(FsError::PermissionDenied))];
-        let result = script(mbox_create(IO, &path), &steps);
-        assert!(matches!(result, Err(MboxCreateError::Fs(_))));
     }
 }

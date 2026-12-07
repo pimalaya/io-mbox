@@ -1,3 +1,5 @@
+//! # Mbox delete
+//!
 //! I/O-free coroutine deleting an mbox file, under lock so no delivery
 //! lands in it while it goes. The Thunderbird summary beside it goes too.
 
@@ -29,6 +31,16 @@ pub enum MboxDeleteError {
     Unlock(MboxLockReleaseError),
     /// A filesystem request failed.
     Fs(MboxFsError),
+}
+
+impl MboxDeleteError {
+    /// The lock error this delete failed with, if any.
+    pub fn lock(&self) -> Option<&MboxLockAcquireError> {
+        match self {
+            Self::Lock(err) => Some(err),
+            _ => None,
+        }
+    }
 }
 
 impl fmt::Display for MboxDeleteError {
@@ -71,16 +83,6 @@ impl From<MboxFsError> for MboxDeleteError {
     }
 }
 
-impl MboxDeleteError {
-    /// The lock error this delete failed with, if any.
-    pub fn lock(&self) -> Option<&MboxLockAcquireError> {
-        match self {
-            Self::Lock(err) => Some(err),
-            _ => None,
-        }
-    }
-}
-
 /// Deletes the mbox file at `path`, under the locks of `opts`.
 ///
 /// `now` is the wall clock, the time since the Unix epoch, which a busy
@@ -112,75 +114,4 @@ async fn delete<V: MboxWriteIo>(io: Io<V>, path: &MboxFsPath) -> Result<(), Mbox
     debug!("mbox deleted");
     file_remove(io, &path.with_suffix(MSF)).await?;
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use core::time::Duration;
-
-    use io_free::fs::FsError;
-
-    use crate::{
-        coroutine::script::{Ask, IO, Reply, script},
-        lock::MboxLockOptions,
-        mbox::delete::*,
-        path::MboxFsPath,
-    };
-
-    fn delete(steps: &[(Ask, Reply)]) -> Result<(), MboxDeleteError> {
-        let lock = MboxLockOptions {
-            skip_dotlock: true,
-            ..Default::default()
-        };
-        let path = MboxFsPath::new("a");
-        script(mbox_delete(IO, &path, &lock, Duration::ZERO), steps)
-    }
-
-    #[test]
-    fn removes_under_lock() {
-        let steps = [
-            (Ask::meta("a"), Reply::meta(0)),
-            (Ask::FcntlLock("a".into()), Reply::Bool(true)),
-            (Ask::meta("a"), Reply::meta(0)),
-            (Ask::Remove("a".into()), Reply::Done),
-            (Ask::Remove("a.msf".into()), Reply::not_found()),
-            (Ask::FcntlUnlock("a".into()), Reply::Done),
-        ];
-        delete(&steps).unwrap();
-    }
-
-    #[test]
-    fn missing_and_bad_replies_unlock() {
-        let steps = [(Ask::meta("a"), Reply::not_found())];
-        assert!(matches!(delete(&steps), Err(MboxDeleteError::NotFound(_))));
-
-        let steps = [
-            (Ask::meta("a"), Reply::meta(0)),
-            (Ask::FcntlLock("a".into()), Reply::Bool(true)),
-            (Ask::meta("a"), Reply::not_found()),
-            (Ask::FcntlUnlock("a".into()), Reply::Done),
-        ];
-        assert!(matches!(delete(&steps), Err(MboxDeleteError::NotFound(_))));
-
-        let steps = [
-            (Ask::meta("a"), Reply::meta(0)),
-            (Ask::FcntlLock("a".into()), Reply::Bool(true)),
-            (Ask::meta("a"), Reply::meta(0)),
-            (
-                Ask::Remove("a".into()),
-                Reply::Fail(FsError::PermissionDenied),
-            ),
-            (Ask::FcntlUnlock("a".into()), Reply::Done),
-        ];
-        assert!(matches!(delete(&steps), Err(MboxDeleteError::Fs(_))));
-
-        let steps = [
-            (Ask::meta("a"), Reply::meta(0)),
-            (
-                Ask::FcntlLock("a".into()),
-                Reply::Fail(FsError::PermissionDenied),
-            ),
-        ];
-        assert!(matches!(delete(&steps), Err(MboxDeleteError::Lock(_))));
-    }
 }

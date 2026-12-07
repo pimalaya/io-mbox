@@ -1,3 +1,5 @@
+//! # List entries
+//!
 //! Lists the messages of an mbox file with the std client.
 //!
 //! ```sh
@@ -6,7 +8,7 @@
 
 use std::{env, path::Path};
 
-use io_mbox::client::MboxClientStd;
+use io_mbox::client::std::MboxClientStd;
 
 fn main() {
     let _ = env_logger::try_init();

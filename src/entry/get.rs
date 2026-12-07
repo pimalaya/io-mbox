@@ -1,3 +1,5 @@
+//! # Entry get
+//!
 //! I/O-free coroutine reading one message of an mbox.
 //!
 //! The entry comes from an index that may be stale, so the bytes read
@@ -5,10 +7,10 @@
 //! another client rewrote the file since, and the caller should sync
 //! the index and retry.
 //!
-//! # Example
+//! ## Example
 //!
 //! ```rust,no_run
-//! use io_mbox::client::MboxClientStd;
+//! use io_mbox::client::std::MboxClientStd;
 //!
 //! let client = MboxClientStd::new("/path/to/mail");
 //! let index = client.index_sync_by_name("archive", None).unwrap().index;
@@ -137,96 +139,4 @@ pub async fn mbox_entry_get<V: Yields<FsFileReadRange>>(
     debug!("got mbox message");
     trace!("id: {}", entry.id);
     Ok(MboxFullEntry { entry, contents })
-}
-
-#[cfg(test)]
-mod tests {
-    use alloc::{string::String, vec::Vec};
-
-    use crate::{
-        coroutine::script::{IO, Reply, host},
-        entry::get::*,
-        flag::MboxFlag,
-        path::MboxFsPath,
-        scan::MboxScanner,
-    };
-
-    const MBOX: &[u8] = b"From a@b Mon Jan  1 00:00:00 2024\nSubject: one\n\n>From here\n\nFrom c@d Mon Jan  1 00:00:00 2024\nSubject: two\nStatus: R\n\nbody\n";
-
-    fn entries(bytes: &[u8]) -> Vec<MboxEntry> {
-        let mut scanner = MboxScanner::new(0, Default::default());
-        let mut entries = scanner.feed(bytes);
-        entries.extend(scanner.finish());
-        entries
-    }
-
-    fn run(
-        file: &[u8],
-        entry: MboxEntry,
-        chunk: usize,
-    ) -> Result<MboxFullEntry, MboxEntryGetError> {
-        let opts = MboxEntryGetOptions {
-            chunk_size: Some(chunk),
-            ..Default::default()
-        };
-        let path = MboxFsPath::new("mbox");
-        let mut memfs = crate::coroutine::script::MemFs::default();
-        memfs.files.insert("mbox".into(), file.to_vec());
-        host(mbox_entry_get(IO, &path, &entry, &opts), |ask| {
-            memfs.answer(ask)
-        })
-    }
-
-    #[test]
-    fn reads_and_unquotes() {
-        let entries = entries(MBOX);
-        for chunk in [1, 5, 4096] {
-            let one = run(MBOX, entries[0].clone(), chunk).unwrap();
-            assert_eq!(one.contents, b"Subject: one\n\nFrom here\n");
-            let two = run(MBOX, entries[1].clone(), chunk).unwrap();
-            assert_eq!(two.contents, b"Subject: two\nStatus: R\n\nbody\n");
-            assert!(two.entry.flags.contains(&MboxFlag::Seen));
-        }
-    }
-
-    #[test]
-    fn trailing_blank_lines_are_content() {
-        let bytes = b"From a@b Mon Jan  1 00:00:00 2024\nSubject: x\n\nbody\n\n\nFrom c@d Mon Jan  1 00:00:00 2024\n\n";
-        let entries = entries(bytes);
-        let one = run(bytes, entries[0].clone(), 4096).unwrap();
-        assert_eq!(one.contents, b"Subject: x\n\nbody\n\n");
-    }
-
-    #[test]
-    fn flag_changes_are_not_staleness() {
-        let entries = entries(MBOX);
-        let rewritten = String::from_utf8_lossy(MBOX).replace("Status: R\n", "Status: O\n");
-        let two = run(rewritten.as_bytes(), entries[1].clone(), 4096).unwrap();
-        assert!(two.entry.flags.contains(&MboxFlag::Old));
-        assert!(!two.entry.flags.contains(&MboxFlag::Seen));
-    }
-
-    #[test]
-    fn moved_messages_are_stale() {
-        let entries = entries(MBOX);
-        let err = run(&MBOX[1..], entries[0].clone(), 4096).unwrap_err();
-        assert!(matches!(err, MboxEntryGetError::Stale(_)));
-        let err = run(&MBOX[..40], entries[1].clone(), 4096).unwrap_err();
-        assert!(matches!(err, MboxEntryGetError::Stale(_)));
-    }
-
-    #[test]
-    fn empty_entries_and_bad_replies() {
-        let path = MboxFsPath::new("x");
-        let entry = MboxEntry::default();
-        let opts = MboxEntryGetOptions::default();
-        let get = mbox_entry_get(IO, &path, &entry, &opts);
-        let result = host(get, |ask| panic!("unexpected {ask:?}"));
-        assert!(matches!(result, Err(MboxEntryGetError::Stale(_))));
-
-        let entry = entries(MBOX).remove(0);
-        let get = mbox_entry_get(IO, &path, &entry, &opts);
-        let result = host(get, |_| Reply::not_found());
-        assert!(matches!(result, Err(MboxEntryGetError::Fs(err)) if err.path.as_str() == "x"));
-    }
 }

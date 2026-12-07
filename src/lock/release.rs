@@ -1,3 +1,5 @@
+//! # Lock release
+//!
 //! I/O-free coroutine releasing the locks of an mbox.
 
 use core::{error::Error, fmt};
@@ -76,66 +78,4 @@ where
     result?;
     debug!("mbox unlocked");
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use io_free::fs::FsError;
-
-    use crate::{
-        coroutine::script::{Ask, IO, Reply, script},
-        lock::{MboxLock, release::*},
-        path::MboxFsPath,
-    };
-
-    fn release(
-        dotlock: bool,
-        fcntl: bool,
-        steps: &[(Ask, Reply)],
-    ) -> Result<(), MboxLockReleaseError> {
-        let lock = MboxLock {
-            path: MboxFsPath::new("inbox"),
-            dotlock,
-            fcntl,
-        };
-        script(mbox_lock_release(IO, &lock), steps)
-    }
-
-    #[test]
-    fn releases_in_reverse_order() {
-        let steps = [
-            (Ask::FcntlUnlock("inbox".into()), Reply::Done),
-            (Ask::DotlockRemove("inbox.lock".into()), Reply::Done),
-        ];
-        release(true, true, &steps).unwrap();
-    }
-
-    #[test]
-    fn skips_locks_not_held() {
-        release(false, false, &[]).unwrap();
-        let steps = [(Ask::DotlockRemove("inbox.lock".into()), Reply::Done)];
-        release(true, false, &steps).unwrap();
-        let steps = [(Ask::FcntlUnlock("inbox".into()), Reply::Done)];
-        release(false, true, &steps).unwrap();
-    }
-
-    #[test]
-    fn a_failed_unlock_still_removes_the_dotlock() {
-        let steps = [
-            (
-                Ask::FcntlUnlock("inbox".into()),
-                Reply::Fail(FsError::PermissionDenied),
-            ),
-            (Ask::DotlockRemove("inbox.lock".into()), Reply::Done),
-        ];
-        let err = release(true, true, &steps).unwrap_err();
-        let MboxLockReleaseError::Fs(err) = err;
-        assert_eq!(err.path.as_str(), "inbox");
-
-        let steps = [(
-            Ask::FcntlUnlock("inbox".into()),
-            Reply::Fail(FsError::Interrupted),
-        )];
-        assert!(release(true, true, &steps).is_err());
-    }
 }

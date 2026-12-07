@@ -1,15 +1,14 @@
-//! A scripted host for tests: each request the coroutine asks goes to a
-//! closure as an [`Ask`], which answers it with a [`Reply`]. [`script`]
-//! checks the requests against a list of steps, [`MemFs`] answers them
-//! from files held in memory.
+//! # Scripted hosts
+//!
+//! Each request a coroutine asks goes to a closure as an [`Ask`], which
+//! answers it with a [`Reply`]: [`script`] checks the requests against a
+//! list of steps, [`MemFs`] answers them from files held in memory.
+
+#![allow(dead_code)]
 
 use core::{future::Future, pin::pin, time::Duration};
 
-use alloc::{
-    collections::BTreeMap,
-    string::{String, ToString},
-    vec::Vec,
-};
+use std::collections::BTreeMap;
 
 use io_free::{
     buffer::ReadBufferNone,
@@ -20,12 +19,12 @@ use io_free::{
         FsFileWriteRange, FsFileWriteRangeParams, FsKind, FsMeta, FsPathCanonicalize, FsPathMeta,
         FsPathPair, FsPathRename, FsYield,
     },
+    io::Io,
     pump::{Pump, PumpState},
     time::{TimeInterrupted, TimeNow, TimeSleep},
     vocab::Yields,
 };
-
-use crate::{
+use io_mbox::{
     coroutine::{Mbox, MboxYield},
     lock::{
         MboxDotlockCreate, MboxDotlockRefresh, MboxDotlockRemove, MboxFcntlLock, MboxFcntlUnlock,
@@ -33,9 +32,12 @@ use crate::{
     },
 };
 
+/// The vocabulary token every scripted coroutine runs with.
+pub const IO: Io<Mbox> = Io::new();
+
 /// A request the coroutine asked, its data owned.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) enum Ask {
+pub enum Ask {
     FileRead(String),
     FileWrite {
         path: String,
@@ -83,12 +85,12 @@ pub(crate) enum Ask {
 
 impl Ask {
     /// A stat of `path`.
-    pub(crate) fn meta(path: &str) -> Self {
+    pub fn meta(path: &str) -> Self {
         Self::Meta(path.to_string())
     }
 
     /// A read of `len` bytes of `path` from `offset`.
-    pub(crate) fn read(path: &str, offset: u64, len: usize) -> Self {
+    pub fn read(path: &str, offset: u64, len: usize) -> Self {
         let path = path.to_string();
         Self::ReadRange { path, offset, len }
     }
@@ -96,7 +98,7 @@ impl Ask {
 
 /// How the host answers a request.
 #[derive(Clone, Debug)]
-pub(crate) enum Reply {
+pub enum Reply {
     /// Done, for a request replying nothing.
     Done,
     Bool(bool),
@@ -113,7 +115,7 @@ pub(crate) enum Reply {
 
 impl Reply {
     /// The metadata of a file of `len` bytes.
-    pub(crate) fn meta(len: u64) -> Self {
+    pub fn meta(len: u64) -> Self {
         Self::Meta(FsMeta {
             kind: FsKind::File,
             len,
@@ -123,13 +125,13 @@ impl Reply {
     }
 
     /// A missing path.
-    pub(crate) fn not_found() -> Self {
+    pub fn not_found() -> Self {
         Self::Fail(FsError::NotFound)
     }
 }
 
 /// Runs `coroutine` over [`Mbox`], each request answered by `answer`.
-pub(crate) fn host<F: Future>(coroutine: F, mut answer: impl FnMut(Ask) -> Reply) -> F::Output {
+pub fn host<F: Future>(coroutine: F, mut answer: impl FnMut(Ask) -> Reply) -> F::Output {
     let coroutine = pin!(coroutine);
     let mut buffer = ReadBufferNone::default();
     let mut pump = Pump::<Mbox, _, _>::new(coroutine, &mut buffer);
@@ -159,7 +161,7 @@ pub(crate) fn host<F: Future>(coroutine: F, mut answer: impl FnMut(Ask) -> Reply
 
 /// Runs `coroutine` against `steps`, each request checked against the
 /// next one and answered with its reply, then checks every step was asked.
-pub(crate) fn script<F: Future>(coroutine: F, steps: &[(Ask, Reply)]) -> F::Output {
+pub fn script<F: Future>(coroutine: F, steps: &[(Ask, Reply)]) -> F::Output {
     let mut steps = steps.iter();
 
     let output = host(coroutine, |ask| match steps.next() {
@@ -325,26 +327,26 @@ fn locks(ask: MboxLocksYield, answer: &mut impl FnMut(Ask) -> Reply, a: Answer<'
 /// Files held in memory, answering the filesystem requests of a
 /// coroutine; every lock is free and the clock stands at zero.
 #[derive(Debug, Default)]
-pub(crate) struct MemFs {
+pub struct MemFs {
     /// The files, by path.
     pub files: BTreeMap<String, Vec<u8>>,
 }
 
 impl MemFs {
     /// Holds one file, `mbox`, with `bytes`.
-    pub(crate) fn mbox(bytes: &[u8]) -> Self {
+    pub fn mbox(bytes: &[u8]) -> Self {
         let mut fs = Self::default();
         fs.files.insert("mbox".into(), bytes.to_vec());
         fs
     }
 
     /// The bytes of the file `mbox`.
-    pub(crate) fn bytes(&self) -> &[u8] {
+    pub fn bytes(&self) -> &[u8] {
         &self.files["mbox"]
     }
 
     /// Answers `ask` from the files.
-    pub(crate) fn answer(&mut self, ask: Ask) -> Reply {
+    pub fn answer(&mut self, ask: Ask) -> Reply {
         let missing = Reply::Fail(FsError::NotFound);
 
         match ask {
@@ -423,6 +425,3 @@ impl MemFs {
         }
     }
 }
-
-/// The vocabulary token every scripted coroutine runs with.
-pub(crate) const IO: io_free::io::Io<Mbox> = io_free::io::Io::new();

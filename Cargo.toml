@@ -29,6 +29,11 @@ path = "examples/std_list_entries.rs"
 required-features = ["std"]
 
 [[test]]
+name = "client"
+path = "tests/client.rs"
+required-features = ["std"]
+
+[[test]]
 name = "corpus"
 path = "tests/corpus.rs"
 required-features = ["std"]

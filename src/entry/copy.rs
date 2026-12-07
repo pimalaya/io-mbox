@@ -1,3 +1,5 @@
+//! # Entry copy
+//!
 //! I/O-free coroutine copying messages from one mbox to another.
 //!
 //! Each message is read with [`mbox_entry_get`] then appended with
@@ -34,6 +36,24 @@ pub enum MboxEntryCopyError {
     Append(MboxEntryAppendError),
 }
 
+impl MboxEntryCopyError {
+    /// The lock error this copy failed with, if any.
+    pub fn lock(&self) -> Option<&MboxLockAcquireError> {
+        match self {
+            Self::Append(err) => err.lock(),
+            Self::Get(_) => None,
+        }
+    }
+
+    /// The mbox this copy found replaced behind its locks, if any.
+    pub fn mbox_replaced(&self) -> Option<&MboxFsPath> {
+        match self {
+            Self::Append(err) => err.mbox_replaced(),
+            Self::Get(_) => None,
+        }
+    }
+}
+
 impl fmt::Display for MboxEntryCopyError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -64,24 +84,6 @@ impl From<MboxEntryAppendError> for MboxEntryCopyError {
     }
 }
 
-impl MboxEntryCopyError {
-    /// The lock error this copy failed with, if any.
-    pub fn lock(&self) -> Option<&MboxLockAcquireError> {
-        match self {
-            Self::Append(err) => err.lock(),
-            Self::Get(_) => None,
-        }
-    }
-
-    /// The mbox this copy found replaced behind its locks, if any.
-    pub fn mbox_replaced(&self) -> Option<&MboxFsPath> {
-        match self {
-            Self::Append(err) => err.mbox_replaced(),
-            Self::Get(_) => None,
-        }
-    }
-}
-
 /// Options of [`mbox_entry_copy`].
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct MboxEntryCopyOptions {
@@ -108,6 +110,7 @@ pub async fn mbox_entry_copy<V: MboxWriteIo>(
     now: Duration,
 ) -> Result<Vec<MboxEntry>, MboxEntryCopyError> {
     let mut clock = MboxWallClock::start(io, now, &opts.lock).await;
+
     entry_copy(io, src, dst, entries, opts, &mut clock).await
 }
 

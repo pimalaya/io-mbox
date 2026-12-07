@@ -1,3 +1,5 @@
+//! # Entry append
+//!
 //! I/O-free coroutine appending messages to an mbox.
 //!
 //! The file is locked, padded so the previous message ends with a blank
@@ -15,10 +17,12 @@
 //! line for a separator, and GNU mailutils rewrites such a file with the
 //! line quoted, merging the message into the previous one.
 //!
-//! # Example
+//! ## Example
 //!
 //! ```rust,no_run
-//! use io_mbox::{client::MboxClientStd, entry::append::MboxEntryAppendItem};
+//! use io_mbox::{
+//!     client::std::MboxClientStd, entry::append::MboxEntryAppendItem,
+//! };
 //!
 //! let client = MboxClientStd::new("/path/to/mail");
 //! let item = MboxEntryAppendItem {
@@ -78,6 +82,29 @@ pub enum MboxEntryAppendError {
     Fs(MboxFsError),
 }
 
+impl MboxEntryAppendError {
+    /// The lock error this append failed with, if any.
+    pub fn lock(&self) -> Option<&MboxLockAcquireError> {
+        match self {
+            Self::Lock(err) => Some(err),
+            _ => None,
+        }
+    }
+
+    /// The mbox this append found replaced behind its locks, if any.
+    pub fn mbox_replaced(&self) -> Option<&MboxFsPath> {
+        match self {
+            Self::Replaced(path) => Some(path),
+            Self::NotFound(_)
+            | Self::NotMbox(_)
+            | Self::Unreadable(_)
+            | Self::Lock(_)
+            | Self::Unlock(_)
+            | Self::Fs(_) => None,
+        }
+    }
+}
+
 impl fmt::Display for MboxEntryAppendError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -130,29 +157,6 @@ impl From<MboxFsError> for MboxEntryAppendError {
     }
 }
 
-impl MboxEntryAppendError {
-    /// The lock error this append failed with, if any.
-    pub fn lock(&self) -> Option<&MboxLockAcquireError> {
-        match self {
-            Self::Lock(err) => Some(err),
-            _ => None,
-        }
-    }
-
-    /// The mbox this append found replaced behind its locks, if any.
-    pub fn mbox_replaced(&self) -> Option<&MboxFsPath> {
-        match self {
-            Self::Replaced(path) => Some(path),
-            Self::NotFound(_)
-            | Self::NotMbox(_)
-            | Self::Unreadable(_)
-            | Self::Lock(_)
-            | Self::Unlock(_)
-            | Self::Fs(_) => None,
-        }
-    }
-}
-
 /// A message to append.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct MboxEntryAppendItem {
@@ -197,6 +201,7 @@ pub async fn mbox_entry_append<V: MboxWriteIo>(
     now: Duration,
 ) -> Result<Vec<MboxEntry>, MboxEntryAppendError> {
     let mut clock = MboxWallClock::start(io, now, &opts.lock).await;
+
     entry_append(io, path, items, opts, &mut clock).await
 }
 
@@ -400,303 +405,4 @@ pub(crate) fn strip_fields(head: &[u8], names: &[&str]) -> Vec<u8> {
         }
     }
     out
-}
-
-#[cfg(test)]
-mod tests {
-    use core::time::Duration;
-
-    use alloc::vec::Vec;
-
-    use io_free::fs::FsError;
-
-    use crate::{
-        coroutine::script::{Ask, IO, MemFs, Reply, host, script},
-        entry::append::*,
-        flag::{MboxFlag, MboxFlags},
-        format::MboxFormat,
-        lock::MboxLockOptions,
-        path::MboxFsPath,
-    };
-
-    fn item(contents: &[u8]) -> MboxEntryAppendItem {
-        MboxEntryAppendItem {
-            contents: contents.to_vec(),
-            timestamp: Some(0),
-            ..Default::default()
-        }
-    }
-
-    fn unlocked() -> MboxEntryAppendOptions {
-        MboxEntryAppendOptions {
-            lock: MboxLockOptions {
-                skip_dotlock: true,
-                skip_fcntl: true,
-                ..Default::default()
-            },
-            ..Default::default()
-        }
-    }
-
-    /// Runs an append against an in-memory file.
-    fn run(
-        file: &mut Vec<u8>,
-        items: Vec<MboxEntryAppendItem>,
-        opts: MboxEntryAppendOptions,
-    ) -> Result<Vec<MboxEntry>, MboxEntryAppendError> {
-        let mut fs = MemFs::mbox(file);
-        let path = MboxFsPath::new("mbox");
-        let append = mbox_entry_append(IO, &path, &items, &opts, Duration::ZERO);
-        let result = host(append, |ask| {
-            if let Ask::WriteRange { offset, .. } = &ask {
-                assert_eq!(*offset as usize, fs.bytes().len());
-            }
-            fs.answer(ask)
-        });
-        *file = fs.bytes().to_vec();
-        result
-    }
-
-    #[test]
-    fn appends_to_an_empty_file() {
-        let mut file = Vec::new();
-        let mut one = item(b"From: A <a@b.c>\nSubject: x\nStatus: RO\n\nFrom here\n");
-        one.flags = MboxFlags::from_iter([MboxFlag::Flagged]);
-        let entries = run(
-            &mut file,
-            vec![one, item(b"Subject: y\n\nno newline")],
-            unlocked(),
-        )
-        .unwrap();
-        assert_eq!(
-            file,
-            b"From a@b.c Thu Jan  1 00:00:00 1970\nFrom: A <a@b.c>\nSubject: x\nX-Status: F\n\n>From here\n\n\
-From MAILER-DAEMON Thu Jan  1 00:00:00 1970\nSubject: y\n\nno newline\n\n"
-                .as_slice()
-        );
-        assert_eq!(entries.len(), 2);
-        assert!(entries[0].flags.contains(&MboxFlag::Flagged));
-        assert_eq!(entries[1].offset, 88);
-    }
-
-    #[test]
-    fn pads_the_previous_message() {
-        for (before, pad) in [
-            (b"x".as_slice(), b"\n\n".as_slice()),
-            (b"x\n", b"\n"),
-            (b"x\n\n", b""),
-            (b"x\r\n\r\n", b""),
-        ] {
-            let mut file = b"From a@b Mon Jan  1 00:00:00 2024\n\n".to_vec();
-            file.extend_from_slice(before);
-            let before = file.clone();
-            let entries = run(&mut file, vec![item(b"Subject: x\n\nbody\n")], unlocked()).unwrap();
-            let offset = before.len() + pad.len();
-            assert_eq!(&file[before.len()..offset], pad);
-            assert_eq!(entries[0].offset as usize, offset);
-        }
-    }
-
-    #[test]
-    fn refuses_a_file_that_is_no_mbox() {
-        for before in [b"root:x:0:0::/root:/bin/sh\n".as_slice(), b"\x7fELF\x02"] {
-            let mut file = before.to_vec();
-            let result = run(&mut file, vec![item(b"Subject: x\n\nbody\n")], unlocked());
-            assert!(matches!(result, Err(MboxEntryAppendError::NotMbox(_))));
-            assert_eq!(file, before);
-        }
-
-        let mut file = b"\nFrom a@b Mon Jan  1 00:00:00 2024\n\nx\n".to_vec();
-        assert!(run(&mut file, vec![item(b"Subject: x\n\nbody\n")], unlocked()).is_ok());
-    }
-
-    #[test]
-    fn a_sender_too_long_for_the_from_line_is_replaced() {
-        let mut file = Vec::new();
-        let contents = format!("From: <{}@b.c>\nSubject: x\n\nbody\n", "a".repeat(4096));
-        let entries = run(&mut file, vec![item(contents.as_bytes())], unlocked()).unwrap();
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].sender, "MAILER-DAEMON");
-        assert!(file.starts_with(b"From MAILER-DAEMON Thu Jan  1 00:00:00 1970\n"));
-    }
-
-    #[test]
-    fn a_message_that_does_not_read_back_as_one_is_refused() {
-        let opts = MboxEntryAppendOptions {
-            format: MboxFormat::MboxCl2,
-            ..unlocked()
-        };
-        let before = b"From a@b Mon Jan  1 00:00:00 2024\n\nx\n\n";
-        let one = item(b"Subject: x\n\nbody\n");
-        let two = item(b"Subject: y\n\nx\n\nFrom c@d Mon Jan  1 00:00:00 2024\ny\n");
-
-        let mut file = before.to_vec();
-        let result = run(&mut file, vec![one, two], opts);
-        assert!(matches!(result, Err(MboxEntryAppendError::Unreadable(1))));
-        assert_eq!(file, before);
-    }
-
-    #[test]
-    fn content_length_variants() {
-        let mut file = Vec::new();
-        let opts = MboxEntryAppendOptions {
-            format: MboxFormat::MboxCl2,
-            ..unlocked()
-        };
-        run(
-            &mut file,
-            vec![item(b"Content-Length: 99\nReturn-Path: <r@s>\n\nFrom x\n")],
-            opts,
-        )
-        .unwrap();
-        assert_eq!(
-            file,
-            b"From r@s Thu Jan  1 00:00:00 1970\nReturn-Path: <r@s>\nContent-Length: 7\n\nFrom x\n\n".as_slice()
-        );
-
-        let mut file = Vec::new();
-        let opts = MboxEntryAppendOptions {
-            format: MboxFormat::MboxCl,
-            ..unlocked()
-        };
-        run(&mut file, vec![item(b"Subject: none")], opts).unwrap();
-        assert_eq!(
-            file,
-            b"From MAILER-DAEMON Thu Jan  1 00:00:00 1970\nSubject: none\nContent-Length: 0\n\n\n"
-                .as_slice()
-        );
-    }
-
-    #[test]
-    fn crlf_messages_are_stored_with_lf() {
-        let mut file = Vec::new();
-        let mut one = item(b"Subject: x\r\n\r\nbody\r\nlone\rcr\r\n");
-        one.flags = MboxFlags::from_iter([MboxFlag::Seen]);
-        let entries = run(&mut file, vec![one], unlocked()).unwrap();
-        assert_eq!(
-            file,
-            b"From MAILER-DAEMON Thu Jan  1 00:00:00 1970\nSubject: x\nStatus: R\n\nbody\nlone\rcr\n\n".as_slice()
-        );
-        assert!(!entries[0].crlf);
-    }
-
-    #[test]
-    fn missing_file_releases_the_locks() {
-        let opts = MboxEntryAppendOptions {
-            lock: MboxLockOptions {
-                skip_dotlock: true,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let path = MboxFsPath::new("mbox");
-        let append = |opts| mbox_entry_append(IO, &path, &[], opts, Duration::ZERO);
-
-        let steps = [(Ask::meta("mbox"), Reply::not_found())];
-        let result = script(append(&opts), &steps);
-        assert!(matches!(result, Err(MboxEntryAppendError::NotFound(_))));
-
-        let steps = [
-            (Ask::meta("mbox"), Reply::meta(0)),
-            (Ask::FcntlLock("mbox".into()), Reply::Bool(true)),
-            (Ask::meta("mbox"), Reply::not_found()),
-            (Ask::FcntlUnlock("mbox".into()), Reply::Done),
-        ];
-        let result = script(append(&opts), &steps);
-        assert!(matches!(result, Err(MboxEntryAppendError::NotFound(_))));
-    }
-
-    #[test]
-    fn unexpected_replies_release_the_locks() {
-        let opts = MboxEntryAppendOptions {
-            lock: MboxLockOptions {
-                skip_dotlock: true,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let path = MboxFsPath::new("mbox");
-        let append = |opts| mbox_entry_append(IO, &path, &[], opts, Duration::ZERO);
-
-        let steps = [
-            (Ask::meta("mbox"), Reply::meta(10)),
-            (Ask::FcntlLock("mbox".into()), Reply::Bool(true)),
-            (Ask::meta("mbox"), Reply::meta(10)),
-            (
-                Ask::read("mbox", 0, 10),
-                Reply::Fail(FsError::PermissionDenied),
-            ),
-            (Ask::FcntlUnlock("mbox".into()), Reply::Done),
-        ];
-        let result = script(append(&opts), &steps);
-        assert!(matches!(result, Err(MboxEntryAppendError::Fs(_))));
-
-        let steps = [
-            (Ask::meta("mbox"), Reply::meta(10)),
-            (Ask::FcntlLock("mbox".into()), Reply::Bool(true)),
-            (Ask::meta("mbox"), Reply::meta(10)),
-            (Ask::read("mbox", 0, 10), Reply::Fail(FsError::Interrupted)),
-        ];
-        let result = script(append(&opts), &steps);
-        assert!(matches!(result, Err(MboxEntryAppendError::Fs(_))));
-    }
-
-    /// The host says the mbox was replaced behind the locks with io-free's
-    /// own variant, no std error behind it.
-    #[test]
-    fn a_write_refused_as_replaced_reports_the_mbox_replaced() {
-        let before = b"From a@b Mon Jan  1 00:00:00 2024\n\nx\n\n";
-        let mut fs = MemFs::mbox(before);
-        let path = MboxFsPath::new("mbox");
-        let items = [item(b"Subject: x\n\nbody\n")];
-        let opts = MboxEntryAppendOptions::default();
-        let append = mbox_entry_append(IO, &path, &items, &opts, Duration::ZERO);
-        let mut refused = false;
-        let mut after = Vec::new();
-
-        let result = host(append, |ask| match ask {
-            Ask::WriteRange { .. } => {
-                refused = true;
-                Reply::Fail(FsError::Replaced)
-            }
-            ask => {
-                if refused {
-                    after.push(ask.clone());
-                }
-                fs.answer(ask)
-            }
-        });
-
-        assert!(
-            matches!(&result, Err(MboxEntryAppendError::Replaced(mbox)) if *mbox == path),
-            "{result:?}"
-        );
-        assert_eq!(fs.bytes(), before);
-        assert_eq!(
-            after,
-            [
-                Ask::FcntlUnlock("mbox".into()),
-                Ask::DotlockRemove("mbox.lock".into()),
-            ]
-        );
-    }
-
-    #[test]
-    fn a_from_line_without_date_takes_the_wall_clock_given() {
-        let mut fs = MemFs::mbox(b"");
-        let path = MboxFsPath::new("mbox");
-        let item = MboxEntryAppendItem {
-            contents: b"Subject: x\n\nbody\n".to_vec(),
-            ..Default::default()
-        };
-        let now = Duration::from_secs(86_400);
-        let (items, opts) = ([item], unlocked());
-        let append = mbox_entry_append(IO, &path, &items, &opts, now);
-        let entries = host(append, |ask| fs.answer(ask)).unwrap();
-        assert_eq!(entries[0].timestamp, 86_400);
-        assert!(
-            fs.bytes()
-                .starts_with(b"From MAILER-DAEMON Fri Jan  2 00:00:00 1970\n")
-        );
-    }
 }

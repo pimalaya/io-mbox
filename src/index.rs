@@ -78,39 +78,7 @@ pub(crate) fn tail_range(size: u64) -> (u64, usize) {
 
 #[cfg(test)]
 mod tests {
-    use crate::{
-        coroutine::MboxFileMeta,
-        entry::MboxEntry,
-        index::{MboxIndex, tail_hash, tail_range},
-    };
-
-    #[test]
-    fn lookups() {
-        let index = MboxIndex {
-            entries: vec![
-                MboxEntry {
-                    id: "a".into(),
-                    pseudo: true,
-                    ..Default::default()
-                },
-                MboxEntry {
-                    id: "b".into(),
-                    offset: 10,
-                    ..Default::default()
-                },
-            ],
-            meta: MboxFileMeta {
-                size: 20,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        assert_eq!(index.get("b").map(|e| e.offset), Some(10));
-        assert!(index.get("c").is_none());
-        assert_eq!(index.messages().count(), 1);
-        assert_eq!(index.next_offset(0), 10);
-        assert_eq!(index.next_offset(1), 20);
-    }
+    use crate::index::{tail_hash, tail_range};
 
     #[test]
     fn tail_helpers() {

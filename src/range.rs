@@ -1,3 +1,5 @@
+//! # Range copy
+//!
 //! I/O-free coroutine copying a byte range between two files, chunk by
 //! chunk, so a rewrite never holds more than one chunk in memory.
 //!
@@ -130,61 +132,4 @@ where
     }
 
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use alloc::vec::Vec;
-
-    use crate::{
-        coroutine::script::{Ask, IO, Reply, host},
-        path::MboxFsPath,
-        range::*,
-    };
-
-    fn range(path: &str, offset: u64) -> MboxRange {
-        MboxRange {
-            path: MboxFsPath::new(path),
-            offset,
-        }
-    }
-
-    #[test]
-    fn copies_in_chunks() {
-        let src = b"0123456789";
-        let mut dst = Vec::new();
-        let (from, to) = (range("src", 2), range("dst", 0));
-        let copy = mbox_range_copy(IO, &from, &to, 7, 3);
-        host(copy, |ask| match ask {
-            Ask::ReadRange { offset, len, .. } => {
-                let start = offset as usize;
-                Reply::Bytes(src[start..(start + len + 1).min(10)].to_vec())
-            }
-            Ask::WriteRange { offset, bytes, .. } => {
-                assert_eq!(offset as usize, dst.len());
-                dst.extend(bytes);
-                Reply::Done
-            }
-            ask => panic!("unexpected {ask:?}"),
-        })
-        .unwrap();
-        assert_eq!(dst, b"2345678");
-    }
-
-    #[test]
-    fn short_reads_and_bad_replies_fail() {
-        let (src, dst) = (range("src", 0), range("dst", 0));
-        let copy = mbox_range_copy(IO, &src, &dst, 4, 3);
-        let result = host(copy, |_| Reply::Bytes(Vec::new()));
-        assert!(matches!(result, Err(MboxRangeCopyError::ShortRead { .. })));
-
-        let (src, dst) = (range("src", 0), range("dst", 0));
-        let copy = mbox_range_copy(IO, &src, &dst, 0, 3);
-        host(copy, |ask| panic!("unexpected {ask:?}")).unwrap();
-
-        let (src, dst) = (range("src", 0), range("dst", 0));
-        let copy = mbox_range_copy(IO, &src, &dst, 4, 3);
-        let result = host(copy, |_| Reply::not_found());
-        assert!(matches!(result, Err(MboxRangeCopyError::Fs(err)) if err.path.as_str() == "src"));
-    }
 }

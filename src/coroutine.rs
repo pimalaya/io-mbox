@@ -1,3 +1,5 @@
+//! # Coroutine core
+//!
 //! The mbox side of the coroutine core: the vocabulary the mbox
 //! coroutines run over, the capabilities they ask of any other, and the
 //! filesystem failure they report.
@@ -22,9 +24,6 @@
 //! the time since the Unix epoch, and counts on from it with the host's
 //! monotonic clock ([`TimeNow`]).
 
-#[cfg(test)]
-pub(crate) mod script;
-
 use core::{error::Error, fmt, future::Future, time::Duration};
 
 use alloc::vec::Vec;
@@ -47,6 +46,37 @@ use crate::{
     },
     path::MboxFsPath,
 };
+
+/// A filesystem request failed on a path.
+#[derive(Clone, Debug)]
+pub struct MboxFsError {
+    /// The path the request named.
+    pub path: MboxFsPath,
+    /// What the host answered.
+    pub source: FsError,
+}
+
+impl MboxFsError {
+    /// Wraps the failure `source` of a request on `path`.
+    pub fn new(path: &MboxFsPath, source: FsError) -> Self {
+        Self {
+            path: path.clone(),
+            source,
+        }
+    }
+}
+
+impl fmt::Display for MboxFsError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Mbox filesystem request on {} failed", self.path)
+    }
+}
+
+impl Error for MboxFsError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        Some(&self.source)
+    }
+}
 
 /// What every writing coroutine asks: the filesystem, the host's clock and
 /// sleeps between two attempts at a busy lock, and the locks.
@@ -78,37 +108,6 @@ vocab! {
         Locks(group crate::mbox_locks_group),
         Now(TimeNow),
         Sleep(TimeSleep),
-    }
-}
-
-/// A filesystem request failed on a path.
-#[derive(Clone, Debug)]
-pub struct MboxFsError {
-    /// The path the request named.
-    pub path: MboxFsPath,
-    /// What the host answered.
-    pub source: FsError,
-}
-
-impl fmt::Display for MboxFsError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "Mbox filesystem request on {} failed", self.path)
-    }
-}
-
-impl Error for MboxFsError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        Some(&self.source)
-    }
-}
-
-impl MboxFsError {
-    /// Wraps the failure `source` of a request on `path`.
-    pub fn new(path: &MboxFsPath, source: FsError) -> Self {
-        Self {
-            path: path.clone(),
-            source,
-        }
     }
 }
 

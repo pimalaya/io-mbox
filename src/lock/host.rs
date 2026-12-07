@@ -1,3 +1,5 @@
+//! # Lock host
+//!
 //! Blocking std answers to the lock requests of [`crate::lock`].
 //!
 //! [`MboxLockHost`] answers [`MboxLocks`](crate::lock::MboxLocks) beside
@@ -52,36 +54,6 @@ pub struct MboxLockHost {
     dotlocks: BTreeMap<String, MboxDotlock>,
     /// Mboxes locked with fcntl and not yet unlocked.
     locked: Vec<MboxLocked>,
-}
-
-/// An mbox this host locked with fcntl.
-#[derive(Debug)]
-struct MboxLocked {
-    /// The path it was locked at.
-    path: String,
-    /// What the locked file is, its device and inode, where the platform
-    /// tells.
-    id: Option<(u64, u64)>,
-}
-
-/// A dotlock as this host created it.
-#[derive(Debug)]
-struct MboxDotlock {
-    /// Inode of the file, when known.
-    inode: Option<u64>,
-    /// What the file holds: the pid, or nothing when writing it failed.
-    content: String,
-}
-
-impl MboxDotlock {
-    /// Whether the file at `path` still is this dotlock, another writer
-    /// not having broken and replaced it.
-    fn is_at(&self, path: &str) -> bool {
-        let inode = fs::metadata(path).map(|meta| inode(&meta));
-        let same_file = inode.is_ok_and(|inode| self.inode.is_none_or(|own| own == inode));
-        let content = fs::read_to_string(path);
-        same_file && content.is_ok_and(|content| content == self.content)
-    }
 }
 
 impl MboxLockHost {
@@ -287,6 +259,36 @@ impl MboxLockHost {
     }
 }
 
+/// An mbox this host locked with fcntl.
+#[derive(Debug)]
+struct MboxLocked {
+    /// The path it was locked at.
+    path: String,
+    /// What the locked file is, its device and inode, where the platform
+    /// tells.
+    id: Option<(u64, u64)>,
+}
+
+/// A dotlock as this host created it.
+#[derive(Debug)]
+struct MboxDotlock {
+    /// Inode of the file, when known.
+    inode: Option<u64>,
+    /// What the file holds: the pid, or nothing when writing it failed.
+    content: String,
+}
+
+impl MboxDotlock {
+    /// Whether the file at `path` still is this dotlock, another writer
+    /// not having broken and replaced it.
+    fn is_at(&self, path: &str) -> bool {
+        let inode = fs::metadata(path).map(|meta| inode(&meta));
+        let same_file = inode.is_ok_and(|inode| self.inode.is_none_or(|own| own == inode));
+        let content = fs::read_to_string(path);
+        same_file && content.is_ok_and(|content| content == self.content)
+    }
+}
+
 /// The group's error for `err`, its kind told apart where the group names
 /// it, kept whole otherwise.
 fn fs_error(err: io::Error) -> FsError {
@@ -352,129 +354,4 @@ fn fcntl_lock(file: &File) -> io::Result<bool> {
 #[cfg(not(unix))]
 fn fcntl_lock(_file: &File) -> io::Result<bool> {
     Ok(true)
-}
-
-#[cfg(test)]
-mod tests {
-    use alloc::{format, string::ToString};
-
-    use std::{
-        fs::{self, OpenOptions},
-        process,
-        time::{Duration, UNIX_EPOCH},
-    };
-
-    use pimalaya_stream::fs::FsHost;
-    use tempfile::tempdir;
-
-    use crate::lock::host::MboxLockHost;
-
-    #[test]
-    fn a_dotlock_replaced_by_another_writer_is_left_alone() {
-        let tmp = tempdir().unwrap();
-        let dotlock = tmp.path().join("box.lock");
-        let dotlock = dotlock.to_str().unwrap();
-        let pid = process::id().to_string();
-        let old = UNIX_EPOCH + Duration::from_secs(1000);
-        let age = |path: &str| {
-            let file = OpenOptions::new().write(true).open(path).unwrap();
-            file.set_modified(old).unwrap();
-        };
-        let modified = |path: &str| fs::metadata(path).unwrap().modified().unwrap();
-
-        let mut host = MboxLockHost::new();
-        assert!(host.dotlock_create(dotlock).unwrap());
-        assert!(!host.dotlock_create(dotlock).unwrap());
-        assert_eq!(fs::read_to_string(dotlock).unwrap(), pid);
-        age(dotlock);
-        host.dotlock_refresh(dotlock).unwrap();
-        assert!(modified(dotlock) > old);
-
-        fs::remove_file(dotlock).unwrap();
-        fs::write(dotlock, b"1").unwrap();
-        age(dotlock);
-        host.dotlock_refresh(dotlock).unwrap();
-        assert_eq!(modified(dotlock), old);
-        host.dotlock_remove(dotlock).unwrap();
-        assert_eq!(fs::read(dotlock).unwrap(), b"1");
-
-        fs::remove_file(dotlock).unwrap();
-        host.dotlock_remove(dotlock).unwrap();
-
-        let mut host = MboxLockHost::new();
-        let mut fs_host = FsHost::new();
-        assert!(host.dotlock_create(dotlock).unwrap());
-        fs::remove_file(dotlock).unwrap();
-        fs::write(dotlock, b"1").unwrap();
-        host.abort(&mut fs_host);
-        assert_eq!(fs::read(dotlock).unwrap(), b"1");
-    }
-
-    #[test]
-    fn abort_removes_the_dotlocks_and_closes_the_locked_files() {
-        let tmp = tempdir().unwrap();
-        let mbox = tmp.path().join("box");
-        let mbox = mbox.to_str().unwrap();
-        let dotlock = format!("{mbox}.lock");
-        fs::write(mbox, b"").unwrap();
-
-        let mut host = MboxLockHost::new();
-        let mut fs_host = FsHost::new();
-        assert!(host.dotlock_create(&dotlock).unwrap());
-        assert!(host.fcntl_lock(&mut fs_host, mbox).unwrap());
-        host.abort(&mut fs_host);
-
-        assert!(!fs::exists(&dotlock).unwrap());
-        assert!(!fs_host.release(mbox), "the locked file is closed");
-    }
-
-    #[test]
-    fn an_unlock_closes_the_locked_file_and_survives_its_removal() {
-        let tmp = tempdir().unwrap();
-        let mbox = tmp.path().join("box");
-        let mbox = mbox.to_str().unwrap();
-        fs::write(mbox, b"").unwrap();
-
-        let mut host = MboxLockHost::new();
-        let mut fs_host = FsHost::new();
-        assert!(host.fcntl_lock(&mut fs_host, mbox).unwrap());
-        host.fcntl_unlock(&mut fs_host, mbox).unwrap();
-        assert!(!fs_host.release(mbox), "the locked file is closed");
-
-        assert!(host.fcntl_lock(&mut fs_host, mbox).unwrap());
-        fs_host.file_remove(mbox).unwrap();
-        host.fcntl_unlock(&mut fs_host, mbox).unwrap();
-    }
-
-    /// Two coroutines on one host never share an fcntl lock: the second
-    /// lock of a file the host locked, by its path or another spelling of
-    /// it, is answered busy, and leaves the first lock held.
-    #[cfg(unix)]
-    #[test]
-    fn one_host_refuses_a_second_lock_of_a_file_it_locked() {
-        let tmp = tempdir().unwrap();
-        let mbox = tmp.path().join("box");
-        fs::write(&mbox, b"").unwrap();
-        let mbox = mbox.to_str().unwrap();
-        let spelling = format!("{}/./box", tmp.path().to_str().unwrap());
-
-        let mut fs_host = FsHost::new();
-        let mut host = MboxLockHost::new();
-        assert!(host.fcntl_lock(&mut fs_host, mbox).unwrap());
-        assert!(!host.fcntl_lock(&mut fs_host, mbox).unwrap());
-        assert!(!host.fcntl_lock(&mut fs_host, &spelling).unwrap());
-
-        let mut other_fs = FsHost::new();
-        let mut other = MboxLockHost::new();
-        assert!(!other.fcntl_lock(&mut other_fs, mbox).unwrap());
-
-        host.fcntl_unlock(&mut fs_host, &spelling).unwrap();
-        assert!(
-            !other.fcntl_lock(&mut other_fs, mbox).unwrap(),
-            "the refused lock unlocks nothing"
-        );
-
-        host.fcntl_unlock(&mut fs_host, mbox).unwrap();
-        assert!(other.fcntl_lock(&mut other_fs, mbox).unwrap());
-    }
 }

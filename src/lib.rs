@@ -57,10 +57,11 @@
 //!
 //! [`client::MboxClient`] and [`client::MboxClientAsync`] (`client`
 //! feature) carry the coroutines as methods over one `run` an application
-//! implements on its own host. [`client::MboxClientStd`] (`std` feature)
-//! is the blocking one, answering the filesystem with pimalaya-stream's
-//! `FsHost`, the locks with [`lock::host::MboxLockHost`] and the clock
-//! with pimalaya-stream's `TimeHost`.
+//! implements on its own host, failing with
+//! [`client::error::MboxClientError`]. [`client::std::MboxClientStd`]
+//! (`std` feature) is the blocking one, answering the filesystem with
+//! pimalaya-stream's `FsHost`, the locks with [`lock::host::MboxLockHost`]
+//! and the clock with pimalaya-stream's `TimeHost`.
 //!
 //! ## Memory
 //!

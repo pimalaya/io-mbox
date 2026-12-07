@@ -1,3 +1,5 @@
+//! # Interop
+//!
 //! Interop with the MUAs sharing mbox files: a file io-mbox appended to,
 //! flagged and pruned must read the same in formail (procmail) and in
 //! GNU mailutils (`mail` and `messages`). Ignored by default, both must
@@ -10,7 +12,7 @@
 use std::{collections::BTreeMap, fs, process::Command};
 
 use io_mbox::{
-    client::MboxClientStd,
+    client::std::MboxClientStd,
     entry::{append::MboxEntryAppendItem, update::MboxEntryUpdateEdit},
     flag::{MboxFlag, MboxFlags},
 };

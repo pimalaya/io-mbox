@@ -1,3 +1,5 @@
+//! # Corpus
+//!
 //! Corpus suite: invariants every mbox must satisfy, with no hand-written
 //! expectation, so any mbox file can be dropped in.
 //!
@@ -38,7 +40,7 @@ use std::{
 };
 
 use io_mbox::{
-    client::MboxClientStd,
+    client::std::MboxClientStd,
     entry::{MboxEntry, append::MboxEntryAppendItem, update::MboxEntryUpdateEdit},
     flag::{MboxFlag, MboxKeyword},
     format::MboxFormat,
