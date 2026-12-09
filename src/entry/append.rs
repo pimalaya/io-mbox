@@ -10,7 +10,7 @@
 //! back: a message that would not read back as one entry, with the
 //! scanner options given, fails the append before the write. A write
 //! that fails leaves the file at its former length: the host restores it
-//! ([`FsFileWriteRange`](io_free::fs::FsFileWriteRange)).
+//! ([`FsFileWriteRange`](io_free::fs::file::FsFileWriteRange)).
 //!
 //! Messages are stored with LF line endings, as MTAs deliver them: a
 //! CRLF message is converted. Other readers do not take a CRLF `From_`
@@ -20,18 +20,33 @@
 //! ## Example
 //!
 //! ```rust,no_run
+//! # #[cfg(all(feature = "client", feature = "std"))]
+//! # {
+//! use std::time::{SystemTime, UNIX_EPOCH};
+//!
 //! use io_mbox::{
-//!     client::std::MboxClientStd, entry::append::MboxEntryAppendItem,
+//!     client::{MboxRun, MboxSession},
+//!     entry::append::MboxEntryAppendItem,
 //! };
 //!
-//! let client = MboxClientStd::new("/path/to/mail");
+//! io_free::app! {
+//!     fs: io_mbox::lock::host;
+//!     time: io_free_hosts::time::std;
+//! }
+//!
+//! let mut app = App::new(&());
+//! let session = MboxSession::new("/path/to/mail");
 //! let item = MboxEntryAppendItem {
 //!     contents: b"Subject: hello\n\nworld\n".to_vec(),
 //!     ..Default::default()
 //! };
-//! let entries = client.entry_append_by_name("archive", vec![item]).unwrap();
+//! let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+//! let entries = app
+//!     .mbox_entry_append_by_name(&session, "archive", vec![item], now)
+//!     .unwrap();
 //!
 //! println!("appended {}", entries[0].id);
+//! # }
 //! ```
 
 use core::{error::Error, fmt, time::Duration};

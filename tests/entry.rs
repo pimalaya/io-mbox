@@ -403,7 +403,7 @@ mod r#move {
 
     use alloc::vec::Vec;
 
-    use io_free::fs::{FsKind, FsMeta};
+    use io_free::fs::path::{FsKind, FsMeta};
 
     use io_mbox::{entry::r#move::*, lock::MboxLockOptions, path::MboxFsPath, scan::MboxScanner};
 
@@ -471,7 +471,7 @@ mod update {
 
     use alloc::{collections::BTreeMap, string::String, vec::Vec};
 
-    use io_free::fs::{FsError, FsFileWriteMode};
+    use io_free::fs::{FsError, file::FsFileWriteMode};
 
     use io_mbox::{
         entry::{MboxEntry, update::*},

@@ -1,12 +1,12 @@
 //! # mbox client error
 //!
-//! [`MboxClientError`], the error of both client surfaces, and the
+//! [`MboxClientError`], the error of every command, and the
 //! questions a caller asks of it: a busy lock, a denied dotlock, an mbox
 //! replaced or changing.
 
 use core::{error::Error, fmt};
 
-use alloc::{boxed::Box, string::String};
+use alloc::string::String;
 
 use crate::{
     entry::{
@@ -14,19 +14,18 @@ use crate::{
         r#move::MboxEntryMoveError, update::MboxEntryUpdateError,
     },
     index::sync::MboxIndexSyncError,
-    lock::{acquire::MboxLockAcquireError, release::MboxLockReleaseError},
+    lock::acquire::MboxLockAcquireError,
     mbox::{
         create::MboxCreateError, delete::MboxDeleteError, list::MboxListError,
         rename::MboxRenameError,
     },
     path::MboxFsPath,
-    range::MboxRangeCopyError,
 };
 
-/// Failure causes returned by a [`MboxClient`] or a [`MboxClientAsync`].
+/// Failure causes returned by the [`MboxRun`] and [`MboxRunAsync`] commands.
 ///
-/// [`MboxClient`]: crate::client::MboxClient
-/// [`MboxClientAsync`]: crate::client::MboxClientAsync
+/// [`MboxRun`]: crate::client::MboxRun
+/// [`MboxRunAsync`]: crate::client::MboxRunAsync
 #[derive(Debug)]
 pub enum MboxClientError {
     /// The index sync coroutine failed.
@@ -41,12 +40,6 @@ pub enum MboxClientError {
     EntryCopy(MboxEntryCopyError),
     /// The entry move coroutine failed.
     EntryMove(MboxEntryMoveError),
-    /// The range copy coroutine failed.
-    RangeCopy(MboxRangeCopyError),
-    /// The lock acquire coroutine failed.
-    LockAcquire(MboxLockAcquireError),
-    /// The lock release coroutine failed.
-    LockRelease(MboxLockReleaseError),
     /// The mbox create coroutine failed.
     MboxCreate(MboxCreateError),
     /// The mbox delete coroutine failed.
@@ -60,8 +53,6 @@ pub enum MboxClientError {
     InvalidName(String),
     /// No message has this id.
     MessageNotFound(String),
-    /// The host failed on its own, outside any request it answered.
-    Transport(Box<dyn Error + Send + Sync>),
 }
 
 impl MboxClientError {
@@ -74,14 +65,10 @@ impl MboxClientError {
             Self::EntryUpdate(err) => Some(err),
             Self::EntryCopy(err) => Some(err),
             Self::EntryMove(err) => Some(err),
-            Self::RangeCopy(err) => Some(err),
-            Self::LockAcquire(err) => Some(err),
-            Self::LockRelease(err) => Some(err),
             Self::MboxCreate(err) => Some(err),
             Self::MboxDelete(err) => Some(err),
             Self::MboxList(err) => Some(err),
             Self::MboxRename(err) => Some(err),
-            Self::Transport(err) => Some(&**err),
             Self::InvalidName(_) | Self::MessageNotFound(_) => None,
         }
     }
@@ -94,7 +81,6 @@ impl MboxClientError {
             Self::EntryCopy(err) => err.lock(),
             Self::EntryMove(err) => err.lock(),
             Self::MboxDelete(err) => err.lock(),
-            Self::LockAcquire(err) => Some(err),
             _ => None,
         }
     }
@@ -131,16 +117,12 @@ impl MboxClientError {
             Self::EntryMove(err) => err.mbox_replaced(),
             Self::IndexSync(_)
             | Self::EntryGet(_)
-            | Self::RangeCopy(_)
-            | Self::LockAcquire(_)
-            | Self::LockRelease(_)
             | Self::MboxCreate(_)
             | Self::MboxDelete(_)
             | Self::MboxList(_)
             | Self::MboxRename(_)
             | Self::InvalidName(_)
-            | Self::MessageNotFound(_)
-            | Self::Transport(_) => None,
+            | Self::MessageNotFound(_) => None,
         }
     }
 
@@ -154,16 +136,12 @@ impl MboxClientError {
             Self::EntryGet(_)
             | Self::EntryAppend(_)
             | Self::EntryCopy(_)
-            | Self::RangeCopy(_)
-            | Self::LockAcquire(_)
-            | Self::LockRelease(_)
             | Self::MboxCreate(_)
             | Self::MboxDelete(_)
             | Self::MboxList(_)
             | Self::MboxRename(_)
             | Self::InvalidName(_)
-            | Self::MessageNotFound(_)
-            | Self::Transport(_) => None,
+            | Self::MessageNotFound(_) => None,
         }
     }
 }
@@ -223,24 +201,6 @@ impl From<MboxEntryCopyError> for MboxClientError {
 impl From<MboxEntryMoveError> for MboxClientError {
     fn from(err: MboxEntryMoveError) -> Self {
         Self::EntryMove(err)
-    }
-}
-
-impl From<MboxRangeCopyError> for MboxClientError {
-    fn from(err: MboxRangeCopyError) -> Self {
-        Self::RangeCopy(err)
-    }
-}
-
-impl From<MboxLockAcquireError> for MboxClientError {
-    fn from(err: MboxLockAcquireError) -> Self {
-        Self::LockAcquire(err)
-    }
-}
-
-impl From<MboxLockReleaseError> for MboxClientError {
-    fn from(err: MboxLockReleaseError) -> Self {
-        Self::LockRelease(err)
     }
 }
 

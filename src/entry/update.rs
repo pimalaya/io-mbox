@@ -25,7 +25,7 @@
 //! wrote), and the host removes it, which the lock host's abort does not.
 //!
 //! A host refusing a request because another program replaced the mbox
-//! behind the locks (pimalaya-stream's `FsHost` does) stops the rewrite:
+//! behind the locks (io-free-hosts' `FsHostStd` does) stops the rewrite:
 //! nothing more is written, the locks are released, and the rewrite fails
 //! as [`MboxEntryUpdateError::Replaced`], the temporary file kept exactly
 //! when the copy back wrote.
@@ -40,19 +40,38 @@
 //! ## Example
 //!
 //! ```rust,no_run
-//! use std::collections::BTreeMap;
-//!
-//! use io_mbox::{
-//!     client::std::MboxClientStd, entry::update::MboxEntryUpdateEdit,
+//! # #[cfg(all(feature = "client", feature = "std"))]
+//! # {
+//! use std::{
+//!     collections::BTreeMap,
+//!     time::{SystemTime, UNIX_EPOCH},
 //! };
 //!
-//! let client = MboxClientStd::new("/path/to/mail");
-//! let index = client.index_sync_by_name("archive", None).unwrap().index;
+//! use io_mbox::{
+//!     client::{MboxRun, MboxSession},
+//!     entry::update::MboxEntryUpdateEdit,
+//! };
+//!
+//! io_free::app! {
+//!     fs: io_mbox::lock::host;
+//!     time: io_free_hosts::time::std;
+//! }
+//!
+//! let mut app = App::new(&());
+//! let session = MboxSession::new("/path/to/mail");
+//! let index = app
+//!     .mbox_index_sync_by_name(&session, "archive", None)
+//!     .unwrap()
+//!     .index;
 //! let id = index.messages().next().unwrap().id.clone();
 //! let edits = BTreeMap::from([(id, MboxEntryUpdateEdit::Remove)]);
-//! let output = client.entry_update_by_name("archive", edits, Some(index)).unwrap();
+//! let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+//! let output = app
+//!     .mbox_entry_update_by_name(&session, "archive", edits, Some(index), now)
+//!     .unwrap();
 //!
 //! println!("{} removed", output.removed);
+//! # }
 //! ```
 
 use core::{error::Error, fmt, mem, time::Duration};
@@ -66,7 +85,10 @@ use alloc::{
 };
 
 use io_free::{
-    fs::{FsError, FsFileWriteMode, FsFileWriteParams, FsIo},
+    fs::{
+        FsError, FsIo,
+        file::{FsFileWriteMode, FsFileWriteParams},
+    },
     io::Io,
 };
 use log::{debug, trace};

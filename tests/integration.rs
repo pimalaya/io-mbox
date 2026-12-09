@@ -13,6 +13,8 @@
 //! Then the locks against a concurrent writer: a busy dotlock, a stale
 //! one, a busy fcntl lock held through another open file description.
 
+mod on_disk;
+
 use std::{
     collections::BTreeMap,
     fs::{self, OpenOptions},
@@ -21,21 +23,24 @@ use std::{
 };
 
 use io_mbox::{
-    client::{error::MboxClientError, std::MboxClientStd},
+    client::{MboxRun, error::MboxClientError},
     entry::append::MboxEntryAppendError,
     entry::{append::MboxEntryAppendItem, update::MboxEntryUpdateEdit},
     flag::{MboxFlag, MboxFlags, MboxKeyword},
     index::sync::MboxIndexSyncOutcome,
     lock::{MboxLockOptions, acquire::MboxLockAcquireError},
+    path::MboxFsPath,
 };
 use tempfile::{TempDir, tempdir};
 
-fn client(tmp: &TempDir) -> MboxClientStd {
-    let mut client = MboxClientStd::new(tmp.path().join("mail"));
-    client.store.inbox = Some(tmp.path().join("spool").into());
-    client.temp_dir = Some(tmp.path().to_path_buf());
-    client.lock.timeout_secs = Some(1);
-    client
+use crate::on_disk::{OnDisk, now};
+
+fn disk(tmp: &TempDir) -> OnDisk {
+    let mut disk = OnDisk::new(tmp.path().join("mail"));
+    disk.session.store.inbox = Some(tmp.path().join("spool").into());
+    disk.session.temp_dir = Some(MboxFsPath::from(tmp.path().to_path_buf()));
+    disk.session.lock.timeout_secs = Some(1);
+    disk
 }
 
 fn item(subject: &str) -> MboxEntryAppendItem {
@@ -52,43 +57,64 @@ fn item(subject: &str) -> MboxEntryAppendItem {
 fn end_to_end() {
     let _ = env_logger::try_init();
     let tmp = tempdir().unwrap();
-    let client = client(&tmp);
+    let mut disk = disk(&tmp);
 
-    assert!(client.mbox_list_readable().unwrap().is_empty());
+    assert!(
+        disk.app
+            .mbox_list_readable(&disk.session)
+            .unwrap()
+            .is_empty()
+    );
 
     fs::write(tmp.path().join("spool"), b"").unwrap();
-    client.mbox_create_by_name("archive").unwrap();
-    client.mbox_create_by_name("lists/rust").unwrap();
+    disk.app
+        .mbox_create_by_name(&disk.session, "archive")
+        .unwrap();
+    disk.app
+        .mbox_create_by_name(&disk.session, "lists/rust")
+        .unwrap();
     assert!(matches!(
-        client.mbox_create_by_name("archive"),
+        disk.app.mbox_create_by_name(&disk.session, "archive"),
         Err(MboxClientError::MboxCreate(_))
     ));
 
-    let names: Vec<String> = client
-        .mbox_list_readable()
+    let names: Vec<String> = disk
+        .app
+        .mbox_list_readable(&disk.session)
         .unwrap()
         .into_iter()
         .map(|m| m.name.to_string())
         .collect();
     assert_eq!(names, ["INBOX", "archive", "lists/rust"]);
 
-    let appended = client
-        .entry_append_by_name("INBOX", vec![item("one"), item("two"), item("three")])
+    let appended = disk
+        .app
+        .mbox_entry_append_by_name(
+            &disk.session,
+            "INBOX",
+            vec![item("one"), item("two"), item("three")],
+            now(),
+        )
         .unwrap();
     assert_eq!(appended.len(), 3);
     assert_eq!(appended[0].sender, "alice@example.org");
 
-    let out = client.index_sync_by_name("INBOX", None).unwrap();
+    let out = disk
+        .app
+        .mbox_index_sync_by_name(&disk.session, "INBOX", None)
+        .unwrap();
     assert_eq!(out.outcome, MboxIndexSyncOutcome::Rebuilt);
     let index = out.index;
     assert_eq!(index.entries, appended);
-    let again = client
-        .index_sync_by_name("INBOX", Some(index.clone()))
+    let again = disk
+        .app
+        .mbox_index_sync_by_name(&disk.session, "INBOX", Some(index.clone()))
         .unwrap();
     assert_eq!(again.outcome, MboxIndexSyncOutcome::Reused);
 
-    let one = client
-        .entry_get_by_id("INBOX", &appended[0].id, Some(index.clone()))
+    let one = disk
+        .app
+        .mbox_entry_get_by_id(&disk.session, "INBOX", &appended[0].id, Some(index.clone()))
         .unwrap();
     assert!(
         one.contents
@@ -103,28 +129,40 @@ fn end_to_end() {
         appended[1].id.clone(),
         MboxEntryUpdateEdit::Flags(flags.clone()),
     )]);
-    let out = client
-        .entry_update_by_name("INBOX", edits, Some(index))
+    let out = disk
+        .app
+        .mbox_entry_update_by_name(&disk.session, "INBOX", edits, Some(index), now())
         .unwrap();
     assert_eq!(out.updated, 1);
-    let two = client
-        .entry_get_by_name("INBOX", out.index.entries[1].clone())
+    let two = disk
+        .app
+        .mbox_entry_get_by_name(&disk.session, "INBOX", out.index.entries[1].clone())
         .unwrap();
     assert_eq!(two.entry.flags, flags);
     assert!(String::from_utf8_lossy(&two.contents).contains("Status: R\nX-Status: F\n"));
 
-    let copied = client
-        .entry_copy_by_name("INBOX", "archive", vec![out.index.entries[1].clone()])
+    let copied = disk
+        .app
+        .mbox_entry_copy_by_name(
+            &disk.session,
+            "INBOX",
+            "archive",
+            vec![out.index.entries[1].clone()],
+            now(),
+        )
         .unwrap();
     assert_eq!(copied[0].id, appended[1].id);
     assert_eq!(copied[0].flags, flags);
 
-    let moved = client
-        .entry_move_by_name(
+    let moved = disk
+        .app
+        .mbox_entry_move_by_name(
+            &disk.session,
             "INBOX",
             "lists/rust",
             vec![out.index.entries[0].clone()],
             Some(out.index.clone()),
+            now(),
         )
         .unwrap();
     assert_eq!(moved.entries[0].id, appended[0].id);
@@ -138,31 +176,39 @@ fn end_to_end() {
         .write_all(b"From mta@example.org Mon Jan  1 00:00:00 2024\nSubject: delivered\n\nhi\n\n")
         .unwrap();
     drop(spool);
-    let out = client
-        .index_sync_by_name("INBOX", Some(moved.index))
+    let out = disk
+        .app
+        .mbox_index_sync_by_name(&disk.session, "INBOX", Some(moved.index))
         .unwrap();
     assert_eq!(out.outcome, MboxIndexSyncOutcome::Resumed);
     assert_eq!(out.index.entries.len(), 3);
     assert_eq!(
         out.index,
-        client.index_sync_by_name("INBOX", None).unwrap().index
+        disk.app
+            .mbox_index_sync_by_name(&disk.session, "INBOX", None)
+            .unwrap()
+            .index
     );
 
-    client
-        .mbox_rename_by_name("lists/rust", "lists/rustlang")
+    disk.app
+        .mbox_rename_by_name(&disk.session, "lists/rust", "lists/rustlang")
         .unwrap();
     assert!(matches!(
-        client.mbox_rename_by_name("nope", "x"),
+        disk.app.mbox_rename_by_name(&disk.session, "nope", "x"),
         Err(MboxClientError::MboxRename(_))
     ));
-    client.mbox_delete_by_name("archive").unwrap();
+    disk.app
+        .mbox_delete_by_name(&disk.session, "archive", now())
+        .unwrap();
     assert!(matches!(
-        client.mbox_delete_by_name("archive"),
+        disk.app
+            .mbox_delete_by_name(&disk.session, "archive", now()),
         Err(MboxClientError::MboxDelete(_))
     ));
 
-    let names: Vec<String> = client
-        .mbox_list_readable()
+    let names: Vec<String> = disk
+        .app
+        .mbox_list_readable(&disk.session)
         .unwrap()
         .into_iter()
         .map(|m| m.name.to_string())
@@ -181,29 +227,48 @@ fn end_to_end() {
 #[test]
 fn a_move_keeps_a_message_whose_sender_no_from_line_can_carry() {
     let tmp = tempdir().unwrap();
-    let client = client(&tmp);
-    client.mbox_create_by_name("target").unwrap();
+    let mut disk = disk(&tmp);
+    disk.app
+        .mbox_create_by_name(&disk.session, "target")
+        .unwrap();
 
     let source = format!(
         "From {} Mon Jan 1 0:00 24\nSubject: long\n\nbody\n",
         "a".repeat(4070)
     );
     fs::write(tmp.path().join("mail/source"), source).unwrap();
-    let index = client.index_sync_by_name("source", None).unwrap().index;
+    let index = disk
+        .app
+        .mbox_index_sync_by_name(&disk.session, "source", None)
+        .unwrap()
+        .index;
     assert_eq!(index.entries.len(), 1);
 
     let entries = index.entries.clone();
-    let moved = client
-        .entry_move_by_name("source", "target", entries, Some(index))
+    let moved = disk
+        .app
+        .mbox_entry_move_by_name(
+            &disk.session,
+            "source",
+            "target",
+            entries,
+            Some(index),
+            now(),
+        )
         .unwrap();
     assert_eq!(moved.entries.len(), 1);
     assert!(moved.index.entries.is_empty());
 
-    let target = client.index_sync_by_name("target", None).unwrap().index;
+    let target = disk
+        .app
+        .mbox_index_sync_by_name(&disk.session, "target", None)
+        .unwrap()
+        .index;
     assert_eq!(target.entries, moved.entries);
     assert_eq!(target.entries[0].sender, "MAILER-DAEMON");
-    let message = client
-        .entry_get_by_name("target", target.entries[0].clone())
+    let message = disk
+        .app
+        .mbox_entry_get_by_name(&disk.session, "target", target.entries[0].clone())
         .unwrap();
     assert_eq!(message.contents, b"Subject: long\n\nbody\n");
 }
@@ -211,8 +276,10 @@ fn a_move_keeps_a_message_whose_sender_no_from_line_can_carry() {
 #[test]
 fn a_name_leaving_the_root_is_refused() {
     let tmp = tempdir().unwrap();
-    let client = client(&tmp);
-    client.mbox_create_by_name("inside").unwrap();
+    let mut disk = disk(&tmp);
+    disk.app
+        .mbox_create_by_name(&disk.session, "inside")
+        .unwrap();
     let inside = tmp.path().join("mail/inside");
     let outside = tmp.path().join("notes");
     let notes = b"From a@b Mon Jan  1 00:00:00 2024\n\nx\n";
@@ -232,29 +299,55 @@ fn a_name_leaving_the_root_is_refused() {
         "",
         "in\0side",
     ] {
-        assert!(refused(client.mbox_delete_by_name(name)), "{name:?}");
         assert!(
-            refused(client.mbox_rename_by_name(name, "renamed")),
+            refused(disk.app.mbox_delete_by_name(&disk.session, name, now())),
             "{name:?}"
         );
         assert!(
-            refused(client.mbox_rename_by_name("inside", name)),
-            "{name:?}"
-        );
-        assert!(refused(client.mbox_create_by_name(name)), "{name:?}");
-        assert!(
-            refused(client.entry_append_by_name(name, vec![item("x")])),
+            refused(disk.app.mbox_rename_by_name(&disk.session, name, "renamed")),
             "{name:?}"
         );
         assert!(
-            refused(client.entry_update_by_name(name, BTreeMap::new(), None)),
+            refused(disk.app.mbox_rename_by_name(&disk.session, "inside", name)),
             "{name:?}"
         );
         assert!(
-            refused(client.entry_copy_by_name("inside", name, Vec::new())),
+            refused(disk.app.mbox_create_by_name(&disk.session, name)),
             "{name:?}"
         );
-        assert!(refused(client.index_sync_by_name(name, None)), "{name:?}");
+        assert!(
+            refused(disk.app.mbox_entry_append_by_name(
+                &disk.session,
+                name,
+                vec![item("x")],
+                now()
+            )),
+            "{name:?}"
+        );
+        assert!(
+            refused(disk.app.mbox_entry_update_by_name(
+                &disk.session,
+                name,
+                BTreeMap::new(),
+                None,
+                now()
+            )),
+            "{name:?}"
+        );
+        assert!(
+            refused(disk.app.mbox_entry_copy_by_name(
+                &disk.session,
+                "inside",
+                name,
+                Vec::new(),
+                now()
+            )),
+            "{name:?}"
+        );
+        assert!(
+            refused(disk.app.mbox_index_sync_by_name(&disk.session, name, None)),
+            "{name:?}"
+        );
     }
 
     assert!(inside.exists());
@@ -267,10 +360,12 @@ fn a_name_leaving_the_root_is_refused() {
 #[test]
 fn a_listing_walks_each_directory_once() {
     let tmp = tempdir().unwrap();
-    let client = client(&tmp);
+    let mut disk = disk(&tmp);
     let root = tmp.path().join("mail");
-    client.mbox_create_by_name("a").unwrap();
-    client.mbox_create_by_name("sub/b").unwrap();
+    disk.app.mbox_create_by_name(&disk.session, "a").unwrap();
+    disk.app
+        .mbox_create_by_name(&disk.session, "sub/b")
+        .unwrap();
     fs::create_dir(tmp.path().join("far")).unwrap();
     fs::write(tmp.path().join("far/c"), b"").unwrap();
 
@@ -280,8 +375,9 @@ fn a_listing_walks_each_directory_once() {
     std::os::unix::fs::symlink(tmp.path().join("far"), root.join("far")).unwrap();
     std::os::unix::fs::symlink(root.join("a"), root.join("alias")).unwrap();
 
-    let names: Vec<String> = client
-        .mbox_list_readable()
+    let names: Vec<String> = disk
+        .app
+        .mbox_list_readable(&disk.session)
         .unwrap()
         .into_iter()
         .map(|m| m.name.to_string())
@@ -292,16 +388,18 @@ fn a_listing_walks_each_directory_once() {
 #[test]
 fn a_mailbox_cannot_be_named_after_a_side_file() {
     let tmp = tempdir().unwrap();
-    let client = client(&tmp);
-    client.mbox_create_by_name("x").unwrap();
+    let mut disk = disk(&tmp);
+    disk.app.mbox_create_by_name(&disk.session, "x").unwrap();
 
     for name in ["x.lock", "x.msf", "x.lock/y", "y/x.msf"] {
-        let created = client.mbox_create_by_name(name);
+        let created = disk.app.mbox_create_by_name(&disk.session, name);
         assert!(
             matches!(created, Err(MboxClientError::InvalidName(_))),
             "{name}"
         );
-        let appended = client.entry_append_by_name(name, vec![item("x")]);
+        let appended =
+            disk.app
+                .mbox_entry_append_by_name(&disk.session, name, vec![item("x")], now());
         assert!(
             matches!(appended, Err(MboxClientError::InvalidName(_))),
             "{name}"
@@ -310,8 +408,9 @@ fn a_mailbox_cannot_be_named_after_a_side_file() {
 
     fs::create_dir(tmp.path().join("mail/dir.lock")).unwrap();
     fs::write(tmp.path().join("mail/dir.lock/hidden"), b"").unwrap();
-    let names: Vec<String> = client
-        .mbox_list_readable()
+    let names: Vec<String> = disk
+        .app
+        .mbox_list_readable(&disk.session)
         .unwrap()
         .into_iter()
         .map(|m| m.name.to_string())
@@ -322,15 +421,19 @@ fn a_mailbox_cannot_be_named_after_a_side_file() {
 #[test]
 fn a_rewrite_leaves_no_temp_file_beside_the_mbox() {
     let tmp = tempdir().unwrap();
-    let mut client = client(&tmp);
-    client.temp_dir = None;
-    client.mbox_create_by_name("box").unwrap();
-    let appended = client
-        .entry_append_by_name("box", vec![item("one"), item("two")])
+    let mut disk = disk(&tmp);
+    disk.session.temp_dir = None;
+    disk.app.mbox_create_by_name(&disk.session, "box").unwrap();
+    let appended = disk
+        .app
+        .mbox_entry_append_by_name(&disk.session, "box", vec![item("one"), item("two")], now())
         .unwrap();
 
     let edits = BTreeMap::from([(appended[0].id.clone(), MboxEntryUpdateEdit::Remove)]);
-    let out = client.entry_update_by_name("box", edits, None).unwrap();
+    let out = disk
+        .app
+        .mbox_entry_update_by_name(&disk.session, "box", edits, None, now())
+        .unwrap();
     assert_eq!(out.removed, 1);
 
     let left: Vec<String> = fs::read_dir(tmp.path().join("mail"))
@@ -343,13 +446,14 @@ fn a_rewrite_leaves_no_temp_file_beside_the_mbox() {
 #[test]
 fn busy_dotlock_blocks_writers() {
     let tmp = tempdir().unwrap();
-    let mut client = client(&tmp);
-    client.lock.timeout_secs = Some(0);
+    let mut disk = disk(&tmp);
+    disk.session.lock.timeout_secs = Some(0);
     fs::write(tmp.path().join("spool"), b"").unwrap();
     fs::write(tmp.path().join("spool.lock"), b"").unwrap();
 
-    let err = client
-        .entry_append_by_name("INBOX", vec![item("x")])
+    let err = disk
+        .app
+        .mbox_entry_append_by_name(&disk.session, "INBOX", vec![item("x")], now())
         .unwrap_err();
     assert!(matches!(
         err,
@@ -370,8 +474,8 @@ fn busy_dotlock_blocks_writers() {
         .unwrap();
     lock.set_modified(old).unwrap();
     drop(lock);
-    client
-        .entry_append_by_name("INBOX", vec![item("x")])
+    disk.app
+        .mbox_entry_append_by_name(&disk.session, "INBOX", vec![item("x")], now())
         .unwrap();
     assert!(!tmp.path().join("spool.lock").exists());
 }
@@ -382,8 +486,8 @@ fn busy_dotlock_blocks_writers() {
 #[test]
 fn a_dangling_dotlock_link_ends_at_the_timeout() {
     let tmp = tempdir().unwrap();
-    let mut client = client(&tmp);
-    client.lock.timeout_secs = Some(0);
+    let mut disk = disk(&tmp);
+    disk.session.lock.timeout_secs = Some(0);
     fs::write(tmp.path().join("spool"), b"").unwrap();
     let nowhere = tmp.path().join("nowhere");
     std::os::unix::fs::symlink(&nowhere, tmp.path().join("spool.lock")).unwrap();
@@ -391,7 +495,9 @@ fn a_dangling_dotlock_link_ends_at_the_timeout() {
     let (done, wait) = std::sync::mpsc::channel();
 
     std::thread::spawn(move || {
-        let appended = client.entry_append_by_name("INBOX", vec![item("x")]);
+        let appended =
+            disk.app
+                .mbox_entry_append_by_name(&disk.session, "INBOX", vec![item("x")], now());
         let _ = done.send(appended);
     });
 
@@ -413,8 +519,8 @@ fn busy_fcntl_lock_blocks_writers() {
     use std::os::fd::AsRawFd;
 
     let tmp = tempdir().unwrap();
-    let mut client = client(&tmp);
-    client.lock = MboxLockOptions {
+    let mut disk = disk(&tmp);
+    disk.session.lock = MboxLockOptions {
         skip_dotlock: true,
         timeout_secs: Some(0),
         ..Default::default()
@@ -434,8 +540,9 @@ fn busy_fcntl_lock_blocks_writers() {
     let ret = unsafe { libc::fcntl(holder.as_raw_fd(), libc::F_SETLK, &mut flock) };
     assert_eq!(ret, 0);
 
-    let err = client
-        .entry_append_by_name("INBOX", vec![item("x")])
+    let err = disk
+        .app
+        .mbox_entry_append_by_name(&disk.session, "INBOX", vec![item("x")], now())
         .unwrap_err();
     assert!(matches!(
         err,
@@ -445,8 +552,8 @@ fn busy_fcntl_lock_blocks_writers() {
     ));
 
     drop(holder);
-    client
-        .entry_append_by_name("INBOX", vec![item("x")])
+    disk.app
+        .mbox_entry_append_by_name(&disk.session, "INBOX", vec![item("x")], now())
         .unwrap();
 }
 
@@ -456,16 +563,18 @@ fn unwritable_spool_directory_names_the_option() {
     use std::os::unix::fs::PermissionsExt;
 
     let tmp = tempdir().unwrap();
-    let client = client(&tmp);
+    let disk = disk(&tmp);
     let spool_dir = tmp.path().join("var-mail");
     fs::create_dir(&spool_dir).unwrap();
     fs::write(spool_dir.join("me"), b"").unwrap();
     fs::set_permissions(&spool_dir, fs::Permissions::from_mode(0o555)).unwrap();
 
-    let mut client = client;
-    client.store.inbox = Some(spool_dir.join("me").into());
+    let mut disk = disk;
+    disk.session.store.inbox = Some(spool_dir.join("me").into());
 
-    let result = client.entry_append_by_name("INBOX", vec![item("x")]);
+    let result = disk
+        .app
+        .mbox_entry_append_by_name(&disk.session, "INBOX", vec![item("x")], now());
     fs::set_permissions(&spool_dir, fs::Permissions::from_mode(0o755)).unwrap();
 
     // NOTE: root ignores directory permissions.
@@ -476,9 +585,9 @@ fn unwritable_spool_directory_names_the_option() {
     assert!(err.dotlock_denied().is_some());
     assert!(err.to_string().contains("skip dotlocking"));
 
-    client.lock.skip_dotlock = true;
-    client
-        .entry_append_by_name("INBOX", vec![item("x")])
+    disk.session.lock.skip_dotlock = true;
+    disk.app
+        .mbox_entry_append_by_name(&disk.session, "INBOX", vec![item("x")], now())
         .unwrap();
 }
 
@@ -490,14 +599,16 @@ fn concurrent_delivery_is_never_lost() {
     use std::{os::fd::AsRawFd, thread};
 
     let tmp = tempdir().unwrap();
-    let mut client = client(&tmp);
-    client.lock.timeout_secs = Some(30);
+    let mut disk = disk(&tmp);
+    disk.session.lock.timeout_secs = Some(30);
     let spool = tmp.path().join("spool");
     fs::write(&spool, b"").unwrap();
-    client
-        .entry_append_by_name(
+    disk.app
+        .mbox_entry_append_by_name(
+            &disk.session,
             "INBOX",
             (0..20).map(|i| item(&format!("seed{i}"))).collect(),
+            now(),
         )
         .unwrap();
 
@@ -546,8 +657,9 @@ fn concurrent_delivery_is_never_lost() {
         if !mta.is_finished() {
             racing += 1;
         }
-        let current = client
-            .index_sync_by_name("INBOX", index.take())
+        let current = disk
+            .app
+            .mbox_index_sync_by_name(&disk.session, "INBOX", index.take())
             .unwrap()
             .index;
         let mut edits = BTreeMap::new();
@@ -563,8 +675,8 @@ fn concurrent_delivery_is_never_lost() {
             }
         }
         index = Some(
-            client
-                .entry_update_by_name("INBOX", edits, Some(current))
+            disk.app
+                .mbox_entry_update_by_name(&disk.session, "INBOX", edits, Some(current), now())
                 .unwrap()
                 .index,
         );
@@ -572,10 +684,17 @@ fn concurrent_delivery_is_never_lost() {
     mta.join().unwrap();
     assert!(racing >= 3, "the rewrites did not race the deliveries");
 
-    let index = client.index_sync_by_name("INBOX", index).unwrap().index;
+    let index = disk
+        .app
+        .mbox_index_sync_by_name(&disk.session, "INBOX", index)
+        .unwrap()
+        .index;
     assert_eq!(
         index,
-        client.index_sync_by_name("INBOX", None).unwrap().index
+        disk.app
+            .mbox_index_sync_by_name(&disk.session, "INBOX", None)
+            .unwrap()
+            .index
     );
     assert_eq!(index.entries.len(), 20 - removed + deliveries);
 

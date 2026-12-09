@@ -20,7 +20,11 @@ use core::{error::Error, fmt};
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use io_free::{
-    fs::{FsDirRead, FsError, FsKind, FsPathCanonicalize, FsPathMeta},
+    fs::{
+        FsError,
+        dir::FsDirRead,
+        path::{FsKind, FsPathCanonicalize, FsPathMeta},
+    },
     io::Io,
     vocab::Yields,
 };

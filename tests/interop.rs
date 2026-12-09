@@ -9,21 +9,26 @@
 //! nix shell nixpkgs#procmail nixpkgs#mailutils -c cargo test --test interop -- --ignored
 //! ```
 
+mod on_disk;
+
 use std::{collections::BTreeMap, fs, process::Command};
 
 use io_mbox::{
-    client::std::MboxClientStd,
+    client::MboxRun,
     entry::{append::MboxEntryAppendItem, update::MboxEntryUpdateEdit},
     flag::{MboxFlag, MboxFlags},
+    path::MboxFsPath,
 };
 use tempfile::tempdir;
+
+use crate::on_disk::{OnDisk, now};
 
 #[test]
 #[ignore = "needs formail and GNU mail on the PATH"]
 fn formail_and_mail_read_what_io_mbox_writes() {
     let tmp = tempdir().unwrap();
-    let mut client = MboxClientStd::new(tmp.path());
-    client.temp_dir = Some(tmp.path().to_path_buf());
+    let mut disk = OnDisk::new(tmp.path());
+    disk.session.temp_dir = Some(MboxFsPath::from(tmp.path().to_path_buf()));
     fs::write(tmp.path().join("box"), b"").unwrap();
 
     // NOTE: message 4 comes with CRLF line endings, which the append must
@@ -41,7 +46,10 @@ fn formail_and_mail_read_what_io_mbox_writes() {
             }
         })
         .collect();
-    let entries = client.entry_append_by_name("box", items).unwrap();
+    let entries = disk
+        .app
+        .mbox_entry_append_by_name(&disk.session, "box", items, now())
+        .unwrap();
 
     let edits = BTreeMap::from([
         (entries[0].id.clone(), MboxEntryUpdateEdit::Remove),
@@ -58,7 +66,9 @@ fn formail_and_mail_read_what_io_mbox_writes() {
             MboxEntryUpdateEdit::Flags(MboxFlags::from_iter([MboxFlag::Old])),
         ),
     ]);
-    client.entry_update_by_name("box", edits, None).unwrap();
+    disk.app
+        .mbox_entry_update_by_name(&disk.session, "box", edits, None, now())
+        .unwrap();
     let path = tmp.path().join("box");
 
     let out = Command::new("sh")

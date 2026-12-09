@@ -1,11 +1,23 @@
 //! # Lock host
 //!
-//! Blocking std answers to the lock requests of [`crate::lock`].
+//! [`MboxLockHost`], the blocking filesystem module of a catalogue running
+//! io-mbox: io-free-hosts' [`FsHostStd`] answering io-free's filesystem
+//! group, beside the answers to the lock requests of [`crate::lock`].
 //!
-//! [`MboxLockHost`] answers [`MboxLocks`](crate::lock::MboxLocks) beside
-//! pimalaya-stream's [`FsHost`], which answers io-free's filesystem group:
-//! an application whose vocabulary embeds both groups answers the first
-//! with this host and the second with the [`FsHost`] it hands to it.
+//! The lock requests route to the filesystem slot ([`MboxFs`]): the fcntl
+//! lock is taken on the descriptor [`FsHostStd::hold`] gives, so every
+//! request on the mbox goes through that very descriptor while it is
+//! locked, and released by closing it ([`FsHostStd::release`]): closing
+//! any descriptor drops a classic POSIX lock, whatever its kind. One
+//! module so holds both. An application names it in its catalogue in
+//! place of io-free-hosts' own filesystem module:
+//!
+//! ```rust,ignore
+//! io_free::app! {
+//!     fs: io_mbox::lock::host;
+//!     time: io_free_hosts::time::std;
+//! }
+//! ```
 //!
 //! A dotlock holds the pid of the process, and is only refreshed or
 //! removed while it still is the file this host created, by its inode and
@@ -13,12 +25,8 @@
 //!
 //! The fcntl lock is an open file description lock (`F_OFD_SETLK`) on
 //! Linux, which conflicts with the classic POSIX locks MTAs take, and a
-//! classic `F_SETLK` on other Unix systems. It is taken on the descriptor
-//! [`FsHost::hold`] gives, so every request on the mbox goes through that
-//! very descriptor while it is locked, and released by closing it
-//! ([`FsHost::release`]): closing the descriptor drops the lock, whatever
-//! its kind. On Windows the fcntl lock is a no-op and the dotlock does the
-//! work.
+//! classic `F_SETLK` on other Unix systems. On Windows the fcntl lock is
+//! a no-op and the dotlock does the work.
 
 use core::mem;
 
@@ -37,19 +45,28 @@ use std::{
     time::SystemTime,
 };
 
-use io_free::{buffer::HostBuffers, fs::FsError, pump::Answer, vocab::Yields};
+use io_free::{
+    app::{self, Serve},
+    buffer::HostBuffers,
+    fs::{Fs, FsError, FsIo},
+    pump::Answer,
+    slot,
+    vocab::Yields,
+};
+use io_free_hosts::fs::std::FsHostStd;
 use log::{trace, warn};
-use pimalaya_stream::fs::FsHost;
 
 use crate::lock::{
     MboxDotlockCreate, MboxDotlockRefresh, MboxDotlockRemove, MboxFcntlLock, MboxFcntlUnlock,
-    MboxLocksYield,
+    MboxFs, MboxFsYield, MboxLocksAbort, MboxLocksYield,
 };
 
-/// Answers the lock requests of mbox coroutines, and cleans up after a
-/// failed run.
+/// Answers the filesystem and lock requests of mbox coroutines, and
+/// cleans up after a failed run.
 #[derive(Debug, Default)]
 pub struct MboxLockHost {
+    /// The filesystem module, holding the files locked with fcntl.
+    pub fs: FsHostStd,
     /// Dotlocks created and not yet removed, by path.
     dotlocks: BTreeMap<String, MboxDotlock>,
     /// Mboxes locked with fcntl and not yet unlocked.
@@ -132,22 +149,22 @@ impl MboxLockHost {
     }
 
     /// Tries to take a whole-file write lock on the mbox at `path`, held
-    /// open in `fs`, without blocking; `false` when another process holds
-    /// a conflicting one, the file then closed again.
+    /// open in [`Self::fs`], without blocking; `false` when another process
+    /// holds a conflicting one, the file then closed again.
     ///
     /// A file this host locked already, at `path` or at any other path
     /// leading to it, is answered `false` as well, its file left held: on
-    /// the descriptor [`FsHost::hold`] gives again, the lock would succeed
+    /// the descriptor [`FsHostStd::hold`] gives again, the lock would succeed
     /// and the first unlock would drop both, so two coroutines on one host
     /// never share a lock. Outside Unix, where the lock is a no-op, only
     /// `path` itself is told apart.
-    pub fn fcntl_lock(&mut self, fs: &mut FsHost, path: &str) -> Result<bool, FsError> {
+    pub fn fcntl_lock(&mut self, path: &str) -> Result<bool, FsError> {
         if self.locked.iter().any(|locked| locked.path == path) {
             trace!("fcntl lock {path}: locked by this host already");
             return Ok(false);
         }
 
-        let file = fs.hold(path)?;
+        let file = self.fs.hold(path)?;
         let id = file_id(file);
 
         if id.is_some() && self.locked.iter().any(|locked| locked.id == id) {
@@ -165,43 +182,40 @@ impl MboxLockHost {
                 Ok(true)
             }
             Ok(false) => {
-                fs.release(path);
+                self.fs.release(path);
                 Ok(false)
             }
             Err(err) => {
-                fs.release(path);
+                self.fs.release(path);
                 Err(fs_error(err))
             }
         }
     }
 
     /// Releases the fcntl lock taken on the mbox at `path`, closing the
-    /// file `fs` held for it; a file removed since, and closed then, is no
-    /// failure.
-    pub fn fcntl_unlock(&mut self, fs: &mut FsHost, path: &str) -> Result<(), FsError> {
+    /// file [`Self::fs`] held for it; a file removed since, and closed then,
+    /// is no failure.
+    pub fn fcntl_unlock(&mut self, path: &str) -> Result<(), FsError> {
         trace!("fcntl unlock {path}");
 
         if let Some(i) = self.locked.iter().position(|locked| locked.path == path) {
             self.locked.swap_remove(i);
-            fs.release(path);
+            self.fs.release(path);
         }
 
         Ok(())
     }
 
     /// Answers one request of the lock group with the method matching it,
-    /// the fcntl lock held open in `fs`.
-    ///
-    /// For a vocabulary embedding the group as `Locks(group
-    /// io_mbox::mbox_locks_group)`, its arm is `Yield::Locks(ask) =>
-    /// locks.answer(&mut fs, ask, answer)`.
-    pub fn answer<V, B>(&mut self, fs: &mut FsHost, ask: MboxLocksYield, answer: Answer<'_, V, B>)
+    /// the fcntl lock held open in [`Self::fs`].
+    pub fn answer<V, B>(&mut self, ask: MboxLocksYield, answer: Answer<'_, V, B>)
     where
         V: Yields<MboxDotlockCreate>
             + Yields<MboxDotlockRefresh>
             + Yields<MboxDotlockRemove>
             + Yields<MboxFcntlLock>
-            + Yields<MboxFcntlUnlock>,
+            + Yields<MboxFcntlUnlock>
+            + Yields<MboxLocksAbort>,
         B: HostBuffers,
     {
         match ask {
@@ -218,12 +232,16 @@ impl MboxLockHost {
                 answer.reply(<V as Yields<MboxDotlockRemove>>::reply(reply));
             }
             MboxLocksYield::FcntlLock(path) => {
-                let reply = self.fcntl_lock(fs, &path);
+                let reply = self.fcntl_lock(&path);
                 answer.reply(<V as Yields<MboxFcntlLock>>::reply(reply));
             }
             MboxLocksYield::FcntlUnlock(path) => {
-                let reply = self.fcntl_unlock(fs, &path);
+                let reply = self.fcntl_unlock(&path);
                 answer.reply(<V as Yields<MboxFcntlUnlock>>::reply(reply));
+            }
+            MboxLocksYield::Abort(()) => {
+                self.abort();
+                answer.reply(<V as Yields<MboxLocksAbort>>::reply(()));
             }
         }
     }
@@ -245,7 +263,7 @@ impl MboxLockHost {
     ///
     /// [`TempLeft`]: crate::entry::update::MboxEntryUpdateError::TempLeft
     /// [`Interrupted`]: crate::entry::update::MboxEntryUpdateError::Interrupted
-    pub fn abort(&mut self, fs: &mut FsHost) {
+    pub fn abort(&mut self) {
         for (path, dotlock) in mem::take(&mut self.dotlocks) {
             if dotlock.is_at(&path) {
                 trace!("remove dotlock {path} left behind");
@@ -254,10 +272,45 @@ impl MboxLockHost {
         }
 
         for locked in mem::take(&mut self.locked) {
-            fs.release(&locked.path);
+            self.fs.release(&locked.path);
         }
     }
 }
+
+/// Built from nothing, holding no file and no lock.
+impl app::Module<'_> for MboxLockHost {
+    type Vocab = MboxFs;
+    type View = ();
+
+    fn new((): ()) -> Self {
+        Self::default()
+    }
+}
+
+/// Serves io-free's filesystem group with [`Self::fs`], and the lock group.
+impl<V> Serve<MboxFs, V> for MboxLockHost
+where
+    V: FsIo
+        + Yields<MboxDotlockCreate>
+        + Yields<MboxDotlockRefresh>
+        + Yields<MboxDotlockRemove>
+        + Yields<MboxFcntlLock>
+        + Yields<MboxFcntlUnlock>
+        + Yields<MboxLocksAbort>,
+{
+    fn serve<B: HostBuffers>(&mut self, ask: MboxFsYield, answer: Answer<'_, V, B>) {
+        match ask {
+            MboxFsYield::Fs(ask) => Serve::<Fs, V>::serve(&mut self.fs, ask, answer),
+            MboxFsYield::Locks(ask) => self.answer(ask, answer),
+        }
+    }
+}
+
+/// The module `app!` reads.
+pub type Module<'a> = MboxLockHost;
+
+/// Its slot.
+pub type Slot = slot::Fs;
 
 /// An mbox this host locked with fcntl.
 #[derive(Debug)]

@@ -2,11 +2,11 @@
 
 mbox client library for Rust
 
-This library is composed of 3 feature-gated layers:
+This library is composed of 2 layers, both no_std, and a filesystem module:
 
-- Low-level **I/O-free** coroutines: no_std `async fn` coroutines on [io-free](https://github.com/pimalaya/io-free) containing the whole mbox logic, usable anywhere
-- Mid-level **client traits**: `MboxClient` and `MboxClientAsync`, every operation over one `run` method an application implements on its own host
-- High-level **std client**: `MboxClientStd`, a standard, blocking client driving the coroutines against the local filesystem
+- Low-level **I/O-free** coroutines: `async fn` coroutines on [io-free](https://github.com/pimalaya/io-free) containing the whole mbox logic, usable anywhere
+- High-level **commands** (`client` feature): `MboxRun` and `MboxRunAsync`, io-free's runners extended with every mbox operation, by path or by mailbox name, called on the application's `app!` catalogue
+- The **lock host** (`std` feature): the filesystem module of that catalogue, [io-free-hosts](https://github.com/pimalaya/io-free-hosts)' own with the dotlocks and fcntl locks beside it
 
 ## Table of contents
 
@@ -31,16 +31,39 @@ This library is composed of 3 feature-gated layers:
 - **Full write support**: append, flag, remove, copy and move messages, create, delete, list and rename mailboxes.
 - **Safe rewrites**: dotlock plus fcntl locking, and in-place tail rewrites that keep the file's inode, owner and mode.
 - **Interoperable flags**: the c-client `Status`, `X-Status` and `X-Keywords` fields shared by mutt, Dovecot and UW-IMAP, with Thunderbird's fields read as a fallback.
-- **Standard client**: a blocking client driving the coroutines against the local filesystem.
+- **Commands on any runtime**: blocking or async, the same commands run on the application's catalogue, its filesystem module the lock host.
 
 > [!TIP]
-> I/O mbox is written in [Rust](https://www.rust-lang.org/) and uses [cargo features](https://doc.rust-lang.org/cargo/reference/features.html) to gate the optional client and parser layers. The default feature set is declared in [Cargo.toml](./Cargo.toml) or on [docs.rs](https://docs.rs/crate/io-mbox/latest/features).
+> I/O mbox is written in [Rust](https://www.rust-lang.org/) and uses [cargo features](https://doc.rust-lang.org/cargo/reference/features.html) to gate the optional commands, lock host and parser layers. The default feature set is declared in [Cargo.toml](./Cargo.toml) or on [docs.rs](https://docs.rs/crate/io-mbox/latest/features).
 
 ## Specification coverage
 
 mbox is a family of de-facto formats rather than a standard. This library follows the variants described in [mbox(5)](https://manpages.debian.org/bookworm/mutt/mbox.5.en.html) and the [jdebp mbox family overview](https://web.archive.org/web/20160812091518/https://jdebp.eu./FGA/mail-mbox-formats.html), and the [Dovecot mbox conventions](https://doc.dovecot.org/admin_manual/mailbox_formats/mbox/) for flags, locking and the c-client pseudo message. It reads the four variants and writes mboxrd by default, locks with a dotlock then an fcntl lock (an open file description lock on Linux), and rewrites a file in place from the first changed message, through a temporary copy of the tail, as mutt does.
 
 ## Usage
+
+An application declares its catalogue once with io-free's `app!`, io-mbox's lock host as its filesystem module and a time module, then calls the commands of `MboxRun` on it, lending the commands by name the `MboxSession` of its store:
+
+```rust,ignore
+use io_mbox::{
+    client::{MboxRun, MboxSession},
+    entry::append::MboxEntryAppendItem,
+};
+
+io_free::app! {
+    fs: io_mbox::lock::host;
+    time: io_free_hosts::time::std;
+}
+
+let mut app = App::new(&());
+let session = MboxSession::new("/home/me/mail");
+
+let item = MboxEntryAppendItem { contents: bytes, ..Default::default() };
+let appended = app.mbox_entry_append_by_name(&session, "archive", vec![item], now)?;
+let index = app.mbox_index_sync_by_name(&session, "archive", None)?.index;
+```
+
+A write takes the wall clock, the time since the Unix epoch, as `now`. An async catalogue (`app_async!`) runs the same commands through `MboxRunAsync`, each a `Send` future.
 
 See documentation at [docs.rs](https://docs.rs/io-mbox/latest/io_mbox).
 

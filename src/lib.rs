@@ -6,8 +6,9 @@
 //! I/O-free mbox coroutines on [io-free](io_free): every coroutine is an
 //! `async fn` that asks its host for what it needs (read these bytes at
 //! this offset, take this lock, sleep before retrying) instead of doing
-//! it. The host owns the syscalls and answers each request, whatever the
-//! runtime. The `std` feature ships a blocking host.
+//! it. The application owns the syscalls: its catalogue (`app!`) answers
+//! each request, whatever the runtime. The `std` feature ships the
+//! filesystem module answering the locks beside the files.
 //!
 //! ## The format
 //!
@@ -53,15 +54,16 @@
 //! [`TimeSleep`](io_free::time::TimeSleep). The wall clock is a parameter
 //! of every write, the time since the Unix epoch, never asked.
 //!
-//! ## Clients
+//! ## Commands
 //!
-//! [`client::MboxClient`] and [`client::MboxClientAsync`] (`client`
-//! feature) carry the coroutines as methods over one `run` an application
-//! implements on its own host, failing with
-//! [`client::error::MboxClientError`]. [`client::std::MboxClientStd`]
-//! (`std` feature) is the blocking one, answering the filesystem with
-//! pimalaya-stream's `FsHost`, the locks with [`lock::host::MboxLockHost`]
-//! and the clock with pimalaya-stream's `TimeHost`.
+//! [`client::MboxRun`] and [`client::MboxRunAsync`] (`client` feature)
+//! extend io-free's runners with every operation, by path or by mailbox
+//! name through a [`client::MboxSession`], failing with
+//! [`client::error::MboxClientError`]. The crate ships no client
+//! building its own host: an application names
+//! [`lock::host::MboxLockHost`] (`std` feature), io-free-hosts' filesystem
+//! module with the locks beside it, as its filesystem module, and a time
+//! module such as io-free-hosts' own.
 //!
 //! ## Memory
 //!
@@ -80,7 +82,7 @@
 //! ## Features
 //!
 //! The coroutines are always present and need no feature. `client` adds
-//! the client trait pair, `std` the blocking client and the lock host,
+//! the commands, `std` the lock host over io-free-hosts,
 //! `parser` pulls in mail-parser to expose
 //! [`entry::MboxFullEntry::parsed`], and `serde` derives serde for the
 //! index and its entries, so a caller can persist them.

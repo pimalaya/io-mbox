@@ -68,8 +68,8 @@ mod sync {
     }
 
     fn reply(meta: MboxFileMeta) -> Reply {
-        Reply::Meta(io_free::fs::FsMeta {
-            kind: io_free::fs::FsKind::File,
+        Reply::Meta(io_free::fs::path::FsMeta {
+            kind: io_free::fs::path::FsKind::File,
             len: meta.size,
             modified: None,
             inode: meta.inode,
@@ -229,8 +229,8 @@ mod sync {
         };
         let sync = mbox_index_sync(IO, &path, None, &opts);
         let out = host(sync, |ask| match ask {
-            Ask::Meta(_) => Reply::Meta(io_free::fs::FsMeta {
-                kind: io_free::fs::FsKind::File,
+            Ask::Meta(_) => Reply::Meta(io_free::fs::path::FsMeta {
+                kind: io_free::fs::path::FsKind::File,
                 len: file.len() as u64,
                 modified: Some(core::time::Duration::from_secs(version)),
                 inode: 0,

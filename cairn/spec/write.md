@@ -68,7 +68,7 @@ The host SHALL report a symbolic link to a directory as such in a directory read
 
 ### Requirement: A write never reaches a file its locks do not cover
 
-A write SHALL stop at the first request the host refuses because the mbox's path no longer leads to the file it locked (the host answers `FsError::Replaced`, as pimalaya-stream's `FsHost` does, the request writing nothing), write nothing more, release its locks, and fail as the mbox replaced (`MboxEntryAppendError::Replaced`, `MboxEntryUpdateError::Replaced`). A rewrite SHALL keep and name its temporary file exactly when the copy back wrote to the mbox, a write refused so counting as no write.
+A write SHALL stop at the first request the host refuses because the mbox's path no longer leads to the file it locked (the host answers `FsError::Replaced`, as io-free-hosts' `FsHostStd` does, the request writing nothing), write nothing more, release its locks, and fail as the mbox replaced (`MboxEntryAppendError::Replaced`, `MboxEntryUpdateError::Replaced`). A rewrite SHALL keep and name its temporary file exactly when the copy back wrote to the mbox, a write refused so counting as no write.
 
 The refusal SHALL be told apart by that variant alone, which carries no std error: a build without the `std` feature (an io-free host on `client` alone) fails as the mbox replaced as a build with it does, and a rewrite whose copy back was refused at its first write removes its temporary file.
 

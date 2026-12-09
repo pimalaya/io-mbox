@@ -12,7 +12,10 @@ mod acquire {
 
     use alloc::{string::ToString, vec::Vec};
 
-    use io_free::fs::{FsError, FsKind, FsMeta};
+    use io_free::fs::{
+        FsError,
+        path::{FsKind, FsMeta},
+    };
 
     use io_mbox::{
         lock::{MboxLock, MboxLockOptions, acquire::*},
@@ -302,10 +305,13 @@ mod host {
         time::{Duration, UNIX_EPOCH},
     };
 
-    use pimalaya_stream::fs::FsHost;
+    use io_free::run::Run;
+    use io_mbox::lock::host::MboxLockHost;
     use tempfile::tempdir;
 
-    use io_mbox::lock::host::MboxLockHost;
+    io_free::app! {
+        fs: io_mbox::lock::host;
+    }
 
     #[test]
     fn a_dotlock_replaced_by_another_writer_is_left_alone() {
@@ -340,11 +346,10 @@ mod host {
         host.dotlock_remove(dotlock).unwrap();
 
         let mut host = MboxLockHost::new();
-        let mut fs_host = FsHost::new();
         assert!(host.dotlock_create(dotlock).unwrap());
         fs::remove_file(dotlock).unwrap();
         fs::write(dotlock, b"1").unwrap();
-        host.abort(&mut fs_host);
+        host.abort();
         assert_eq!(fs::read(dotlock).unwrap(), b"1");
     }
 
@@ -357,13 +362,12 @@ mod host {
         fs::write(mbox, b"").unwrap();
 
         let mut host = MboxLockHost::new();
-        let mut fs_host = FsHost::new();
         assert!(host.dotlock_create(&dotlock).unwrap());
-        assert!(host.fcntl_lock(&mut fs_host, mbox).unwrap());
-        host.abort(&mut fs_host);
+        assert!(host.fcntl_lock(mbox).unwrap());
+        host.abort();
 
         assert!(!fs::exists(&dotlock).unwrap());
-        assert!(!fs_host.release(mbox), "the locked file is closed");
+        assert!(!host.fs.release(mbox), "the locked file is closed");
     }
 
     #[test]
@@ -373,15 +377,16 @@ mod host {
         let mbox = mbox.to_str().unwrap();
         fs::write(mbox, b"").unwrap();
 
-        let mut host = MboxLockHost::new();
-        let mut fs_host = FsHost::new();
-        assert!(host.fcntl_lock(&mut fs_host, mbox).unwrap());
-        host.fcntl_unlock(&mut fs_host, mbox).unwrap();
-        assert!(!fs_host.release(mbox), "the locked file is closed");
+        let mut app = App::new(&());
+        let host = &mut app.modules.fs;
+        assert!(host.fcntl_lock(mbox).unwrap());
+        host.fcntl_unlock(mbox).unwrap();
+        assert!(!host.fs.release(mbox), "the locked file is closed");
 
-        assert!(host.fcntl_lock(&mut fs_host, mbox).unwrap());
-        fs_host.file_remove(mbox).unwrap();
-        host.fcntl_unlock(&mut fs_host, mbox).unwrap();
+        assert!(host.fcntl_lock(mbox).unwrap());
+        app.run(|io| io.file_remove(mbox)).unwrap();
+        let host = &mut app.modules.fs;
+        host.fcntl_unlock(mbox).unwrap();
     }
 
     /// Two coroutines on one host never share an fcntl lock: the second
@@ -396,23 +401,21 @@ mod host {
         let mbox = mbox.to_str().unwrap();
         let spelling = format!("{}/./box", tmp.path().to_str().unwrap());
 
-        let mut fs_host = FsHost::new();
         let mut host = MboxLockHost::new();
-        assert!(host.fcntl_lock(&mut fs_host, mbox).unwrap());
-        assert!(!host.fcntl_lock(&mut fs_host, mbox).unwrap());
-        assert!(!host.fcntl_lock(&mut fs_host, &spelling).unwrap());
+        assert!(host.fcntl_lock(mbox).unwrap());
+        assert!(!host.fcntl_lock(mbox).unwrap());
+        assert!(!host.fcntl_lock(&spelling).unwrap());
 
-        let mut other_fs = FsHost::new();
         let mut other = MboxLockHost::new();
-        assert!(!other.fcntl_lock(&mut other_fs, mbox).unwrap());
+        assert!(!other.fcntl_lock(mbox).unwrap());
 
-        host.fcntl_unlock(&mut fs_host, &spelling).unwrap();
+        host.fcntl_unlock(&spelling).unwrap();
         assert!(
-            !other.fcntl_lock(&mut other_fs, mbox).unwrap(),
+            !other.fcntl_lock(mbox).unwrap(),
             "the refused lock unlocks nothing"
         );
 
-        host.fcntl_unlock(&mut fs_host, mbox).unwrap();
-        assert!(other.fcntl_lock(&mut other_fs, mbox).unwrap());
+        host.fcntl_unlock(mbox).unwrap();
+        assert!(other.fcntl_lock(mbox).unwrap());
     }
 }

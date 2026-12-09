@@ -7,7 +7,11 @@ use core::{error::Error, fmt};
 use alloc::{string::ToString, vec::Vec};
 
 use io_free::{
-    fs::{FsDirCreate, FsError, FsFileWrite, FsFileWriteMode, FsFileWriteParams},
+    fs::{
+        FsError,
+        dir::FsDirCreate,
+        file::{FsFileWrite, FsFileWriteMode, FsFileWriteParams},
+    },
     io::Io,
     vocab::Yields,
 };

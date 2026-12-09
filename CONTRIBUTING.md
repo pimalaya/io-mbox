@@ -16,8 +16,8 @@ Everything below documents only what differs from the Pimalaya standards.
 The I/O-free coroutines are the featureless no_std core; every cargo feature only gates additional code and dependencies on top. Check the core stays no_std and each layer still builds:
 
 - no default features: the pure no_std core, no std, no filesystem, no parser.
-- client: the `MboxClient`/`MboxClientAsync` trait pair, its error and the vocabulary token, still no_std.
-- std: the blocking client and the lock host on pimalaya-stream's `FsHost` and `TimeHost`, with fcntl locks through libc on Unix.
+- client: the `MboxRun` and `MboxRunAsync` commands, their error and the `MboxSession`, still no_std; the crate builds no host.
+- std: the lock host, the filesystem module of a catalogue (io-free-hosts' `FsHostStd` with the locks beside it), with fcntl locks through libc on Unix.
 - parser: mail-parser support exposing the parsed-entry helper.
 - serde: serde support for the index and its entries.
 - all features: the default set, plus anything gated behind docsrs.

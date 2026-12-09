@@ -10,21 +10,35 @@
 //! ## Example
 //!
 //! ```rust,no_run
-//! use io_mbox::client::std::MboxClientStd;
+//! # #[cfg(all(feature = "client", feature = "std"))]
+//! # {
+//! use io_mbox::client::{MboxRun, MboxSession};
 //!
-//! let client = MboxClientStd::new("/path/to/mail");
-//! let index = client.index_sync_by_name("archive", None).unwrap().index;
-//! let entry = index.messages().next().unwrap();
-//! let message = client.entry_get_by_name("archive", entry.clone()).unwrap();
+//! io_free::app! {
+//!     fs: io_mbox::lock::host;
+//!     time: io_free_hosts::time::std;
+//! }
+//!
+//! let mut app = App::new(&());
+//! let session = MboxSession::new("/path/to/mail");
+//! let index = app
+//!     .mbox_index_sync_by_name(&session, "archive", None)
+//!     .unwrap()
+//!     .index;
+//! let entry = index.messages().next().unwrap().clone();
+//! let message = app
+//!     .mbox_entry_get_by_name(&session, "archive", entry)
+//!     .unwrap();
 //!
 //! println!("{} bytes", message.contents.len());
+//! # }
 //! ```
 
 use core::{error::Error, fmt};
 
 use alloc::{string::String, vec::Vec};
 
-use io_free::{fs::FsFileReadRange, io::Io, vocab::Yields};
+use io_free::{fs::file::FsFileReadRange, io::Io, vocab::Yields};
 use log::{debug, trace};
 
 use crate::{

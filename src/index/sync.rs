@@ -5,17 +5,26 @@
 //! ## Example
 //!
 //! ```rust,no_run
-//! use io_mbox::{
-//!     client::{IO, MboxClient, std::MboxClientStd},
-//!     index::sync::*,
-//! };
+//! # #[cfg(all(feature = "client", feature = "std"))]
+//! # {
+//! use io_free::run::Run;
+//! use io_mbox::{client::MboxSession, index::sync::*};
 //!
-//! let mut client = MboxClientStd::new("/path/to/mail");
-//! let path = client.store.resolve(&"archive".into()).unwrap();
+//! io_free::app! {
+//!     fs: io_mbox::lock::host;
+//!     time: io_free_hosts::time::std;
+//! }
+//!
+//! let mut app = App::new(&());
+//! let session = MboxSession::new("/path/to/mail");
+//! let path = session.mbox_resolve("archive").unwrap();
 //! let opts = MboxIndexSyncOptions::default();
-//! let output = client.run(mbox_index_sync(IO, &path, None, &opts)).unwrap();
+//! let output = app
+//!     .run(|io| mbox_index_sync(io, &path, None, &opts))
+//!     .unwrap();
 //!
 //! println!("{} messages", output.index.messages().count());
+//! # }
 //! ```
 
 use core::{error::Error, fmt};

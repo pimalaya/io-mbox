@@ -9,10 +9,9 @@
 //! bounded by [`FsIo`], io-free's filesystem group, or by [`MboxWriteIo`]
 //! when it writes: the filesystem, the host's clock and sleeps, and the
 //! locks of [`crate::lock`]. It so runs over any vocabulary holding the
-//! requests it asks: [`Mbox`] for a host answering mbox only, or an
-//! application's own vocabulary declared with [`vocab!`](io_free::vocab!),
-//! embedding the filesystem group and [`crate::mbox_locks_group`] beside
-//! the time requests.
+//! requests it asks: an application's catalogue holding the lock host
+//! of [`crate::lock`] and a time module, or [`Mbox`] for a host answering
+//! mbox only.
 //!
 //! A file is named by its path in every request, one path per request,
 //! and the host opens what it needs. An mbox is one big file, so it is
@@ -30,8 +29,9 @@ use alloc::vec::Vec;
 
 use io_free::{
     fs::{
-        FsError, FsFileReadRange, FsFileRemove, FsFileSync, FsFileTruncate, FsFileWriteRange, FsIo,
-        FsMeta, FsPathMeta,
+        FsError, FsIo,
+        file::{FsFileReadRange, FsFileRemove, FsFileSync, FsFileTruncate, FsFileWriteRange},
+        path::{FsMeta, FsPathMeta},
     },
     io::Io,
     time::{TimeInterrupted, TimeIo, TimeNow, TimeSleep},

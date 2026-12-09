@@ -13,11 +13,14 @@ use std::collections::BTreeMap;
 use io_free::{
     buffer::ReadBufferNone,
     fs::{
-        FsDirCreate, FsDirEntry, FsDirRead, FsDirRemove, FsDirRemoveParams, FsDirSync, FsError,
-        FsFileRead, FsFileReadRange, FsFileReadRangeParams, FsFileRemove, FsFileSync,
-        FsFileTruncate, FsFileTruncateParams, FsFileWrite, FsFileWriteMode, FsFileWriteParams,
-        FsFileWriteRange, FsFileWriteRangeParams, FsKind, FsMeta, FsPathCanonicalize, FsPathMeta,
-        FsPathPair, FsPathRename, FsYield,
+        FsError, FsYield,
+        dir::{FsDirCreate, FsDirEntry, FsDirRead, FsDirRemove, FsDirRemoveParams, FsDirSync},
+        file::{
+            FsFileRead, FsFileReadRange, FsFileReadRangeParams, FsFileRemove, FsFileSync,
+            FsFileTruncate, FsFileTruncateParams, FsFileWrite, FsFileWriteMode, FsFileWriteParams,
+            FsFileWriteRange, FsFileWriteRangeParams,
+        },
+        path::{FsKind, FsMeta, FsPathCanonicalize, FsPathMeta, FsPathPair, FsPathRename},
     },
     io::Io,
     pump::{Pump, PumpState},
@@ -321,6 +324,7 @@ fn locks(ask: MboxLocksYield, answer: &mut impl FnMut(Ask) -> Reply, a: Answer<'
             let reply = unit(answer(Ask::FcntlUnlock(path)));
             a.reply(<Mbox as Yields<MboxFcntlUnlock>>::reply(reply));
         }
+        MboxLocksYield::Abort(()) => panic!("a coroutine asks no abort, its command does"),
     }
 }
 

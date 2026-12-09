@@ -12,9 +12,11 @@
 //! group: what a dotlock holds (the pid of the process), how a writer
 //! tells its own dotlock from another's, and which fcntl lock conflicts
 //! with an MTA's are mbox matters. They form a group of their own,
-//! [`MboxLocks`], which an application's vocabulary embeds as
-//! `Locks(group io_mbox::mbox_locks_group)`; the `std` feature's
-//! [`host::MboxLockHost`] answers it.
+//! [`MboxLocks`], routed to the filesystem slot of a catalogue: the fcntl
+//! lock is taken on the descriptor the filesystem module holds, so one
+//! module answers [`MboxFs`], both groups. The `std` feature's
+//! [`host::MboxLockHost`] is that module; a vocabulary of its own embeds
+//! the group as `Locks(group io_mbox::mbox_locks_group)`.
 //!
 //! [`acquire`] takes both and [`release`] drops them. The write
 //! coroutines of [`crate::entry`] and [`crate::mbox`] run them around
@@ -38,6 +40,7 @@ use io_free::{
     fs::{FsError, FsFallible},
     io::Io,
     pump::Answer,
+    slot::{self, Route},
     vocab,
     vocab::{Request, Yields},
 };
@@ -158,6 +161,34 @@ impl Request for MboxFcntlUnlock {
     type Output<'a> = Result<(), FsError>;
 }
 
+/// Drops every lock the host still holds for the writes it answered:
+/// removes the dotlocks it created that still are its own, and closes
+/// the files it locked, which drops their fcntl locks.
+///
+/// What a run that failed or was interrupted left behind: a coroutine
+/// interrupted, or whose release failed, leaves its locks. The commands of
+/// [`crate::client`] ask it after a failed write; never while another
+/// write of the host still runs.
+pub enum MboxLocksAbort {}
+
+impl Request for MboxLocksAbort {
+    type Params = ();
+    type Output<'a> = ();
+}
+
+/// The reply owns its data: a layer passes the request one level down as
+/// is.
+impl Forward for MboxLocksAbort {
+    fn forward<V, W, B>(io: Io<V>, ask: (), answer: Answer<'_, W, B>) -> impl Future<Output = ()>
+    where
+        V: Yields<Self>,
+        W: Yields<Self>,
+        B: HostBuffers,
+    {
+        forward::owned::<Self, _, _, _, _>(io, ask, answer)
+    }
+}
+
 macro_rules! mbox_lock_requests {
     ($($q:ty),* $(,)?) => {
         $(
@@ -202,8 +233,38 @@ vocab! {
         DotlockRemove(MboxDotlockRemove),
         FcntlLock(MboxFcntlLock),
         FcntlUnlock(MboxFcntlUnlock),
+        Abort(MboxLocksAbort),
     }
 }
+
+vocab! {
+    MboxFs, MboxFsYield, MboxFsOutput {
+        Fs(group io_free::fs_group),
+        Locks(group crate::mbox_locks_group),
+    }
+}
+
+/// Routes the lock requests to the filesystem slot of a catalogue: the
+/// fcntl lock is taken on the descriptor the filesystem module holds, so
+/// one module answers both groups ([`MboxFs`]).
+macro_rules! route_fs {
+    ($($q:ty),* $(,)?) => {
+        $(
+            impl Route for $q {
+                type Slot = slot::Fs;
+            }
+        )*
+    };
+}
+
+route_fs!(
+    MboxDotlockCreate,
+    MboxDotlockRefresh,
+    MboxDotlockRemove,
+    MboxFcntlLock,
+    MboxFcntlUnlock,
+    MboxLocksAbort,
+);
 
 /// The [`MboxLocks`] group of requests, for a vocabulary entry.
 ///
@@ -220,6 +281,7 @@ macro_rules! mbox_locks_group {
             $crate::lock::MboxDotlockRemove,
             $crate::lock::MboxFcntlLock,
             $crate::lock::MboxFcntlUnlock,
+            $crate::lock::MboxLocksAbort,
         ], $($args)*);
     };
 }

@@ -9,7 +9,7 @@
 use core::{error::Error, fmt, mem};
 
 use io_free::{
-    fs::{FsFileReadRange, FsFileWriteRange},
+    fs::file::{FsFileReadRange, FsFileWriteRange},
     io::Io,
     vocab::Yields,
 };

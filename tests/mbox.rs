@@ -10,7 +10,7 @@ mod scripted;
 mod create {
     use alloc::vec::Vec;
 
-    use io_free::fs::{FsError, FsFileWriteMode};
+    use io_free::fs::{FsError, file::FsFileWriteMode};
 
     use io_mbox::{mbox::create::*, path::MboxFsPath};
 
@@ -118,7 +118,7 @@ mod delete {
 mod list {
     use alloc::{collections::BTreeMap, string::ToString, vec::Vec};
 
-    use io_free::fs::{FsDirEntry, FsKind};
+    use io_free::fs::{dir::FsDirEntry, path::FsKind};
 
     use io_mbox::{mbox::list::*, path::MboxFsPath, store::MboxStore};
 

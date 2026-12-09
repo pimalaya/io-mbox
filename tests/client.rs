@@ -1,32 +1,37 @@
-//! # The std client
+//! # Commands on disk
 //!
-//! [`MboxClientStd`] and its error on real files: the locks a failed run
-//! leaves, another program replacing or rewriting the mbox under a write,
-//! the listing filter.
+//! The commands and their error on real files, through io-mbox's lock
+//! host: the locks a failed run leaves, another program replacing or
+//! rewriting the mbox under a write, the listing filter.
+
+mod on_disk;
 
 use core::{
     error::Error,
     future::{Future, poll_fn},
     pin::pin,
-    time::Duration,
 };
 
 use std::{
     collections::BTreeMap,
-    fs,
+    env, fs,
     io::{Seek, SeekFrom, Write},
     path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
 };
 
 use io_free::{
+    app::Serve,
     buffer::ReadBufferNone,
-    fs::{FsError, FsFileReadRange, FsYield},
+    fs::{Fs, FsError, FsYield, file::FsFileReadRange},
+    io::Io,
     pump::{Pump, PumpState},
+    run::Run,
+    time::{Time, TimeYield},
     vocab::Yields,
 };
+use io_free_hosts::time::std::TimeHostStd;
 use io_mbox::{
-    client::{IO, error::MboxClientError, std::MboxClientStd},
+    client::{MboxRun, MboxSession, error::MboxClientError},
     coroutine::{Mbox, MboxYield},
     entry::{
         append::{
@@ -48,8 +53,12 @@ use io_mbox::{
     mbox::{delete::MboxDeleteError, list::MboxListError},
     path::MboxFsPath,
 };
-use pimalaya_stream::{fs::FsHost, time::TimeHost};
 use tempfile::tempdir;
+
+use crate::on_disk::{OnDisk, now};
+
+/// The token of the coroutines the hooked runs pump over [`Mbox`].
+const IO: Io<Mbox> = Io::new();
 
 const MBOX: &[u8] =
     b"From a@b Mon Jan  1 00:00:00 2024\n\nx\n\nFrom c@d Mon Jan  1 00:00:00 2024\n\ny\n";
@@ -92,40 +101,46 @@ Subject: four, a long one so the file grows past the old size
 body four
 ";
 
-/// The wall clock, the time since the Unix epoch.
-fn now() -> Duration {
-    let now = SystemTime::now().duration_since(UNIX_EPOCH);
-    now.unwrap_or_default()
-}
-
 #[test]
 fn abort_removes_dotlocks_and_keeps_a_temp_file_being_copied_back() {
     let tmp = tempdir().unwrap();
-    let mut client = MboxClientStd::new(tmp.path());
-    let mbox = client.mbox_resolve("box").unwrap();
+    let mut disk = OnDisk::new(tmp.path());
+    let mbox = disk.session.mbox_resolve("box").unwrap();
     fs::write(mbox.as_str(), MBOX).unwrap();
     let dotlock = tmp.path().join("box.lock");
 
-    let failing = async {
-        let opts = MboxLockOptions::default();
-        let lock = mbox_lock_acquire(IO, &mbox, &opts, now()).await?;
-        assert!(lock.dotlock && lock.fcntl);
-        assert!(fs::exists(&dotlock).unwrap());
-        Err::<(), _>(MboxLockAcquireError::FcntlBusy(mbox.clone()))
+    let failing = |io| {
+        let mbox = &mbox;
+
+        async move {
+            let opts = MboxLockOptions::default();
+            let lock = mbox_lock_acquire(io, mbox, &opts, now()).await?;
+            assert!(lock.dotlock && lock.fcntl);
+            Err::<(), _>(MboxLockAcquireError::FcntlBusy(mbox.clone()))
+        }
     };
-    let err = client.exec(failing).unwrap_err();
-    assert!(err.lock_busy().is_some());
+    let err = disk.app.run(failing).unwrap_err();
+    assert!(matches!(err, MboxLockAcquireError::FcntlBusy(_)), "{err}");
+    assert!(
+        fs::exists(&dotlock).unwrap(),
+        "a failed run leaves its locks"
+    );
+    disk.app.modules.fs.abort();
     assert!(!fs::exists(&dotlock).unwrap());
 
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
 
-        client.chunk_size = Some(8);
-        let index = client.index_sync_by_name("box", None).unwrap().index;
+        disk.session.chunk_size = Some(8);
+        let index = disk
+            .app
+            .mbox_index_sync_by_name(&disk.session, "box", None)
+            .unwrap()
+            .index;
         let edits = BTreeMap::from([(index.entries[0].id.clone(), MboxEntryUpdateEdit::Remove)]);
         let opts = MboxEntryUpdateOptions {
-            chunk_size: client.chunk_size,
+            chunk_size: disk.session.chunk_size,
             ..Default::default()
         };
 
@@ -144,15 +159,17 @@ fn abort_removes_dotlocks_and_keeps_a_temp_file_being_copied_back() {
             cut = Some(temp);
         };
 
-        let update = async {
-            let mut update = pin!(mbox_entry_update(IO, &mbox, &edits, None, &opts, now()));
+        let (path, edits, opts) = (&mbox, &edits, &opts);
+        let update = move |io| async move {
+            let mut update = pin!(mbox_entry_update(io, path, edits, None, opts, now()));
             poll_fn(|cx| {
                 cut_half_way();
                 update.as_mut().poll(cx)
             })
             .await
         };
-        let result = client.exec(update);
+        let result = disk.app.run(update).map_err(MboxClientError::from);
+        disk.app.modules.fs.abort();
 
         let temp = cut.unwrap();
         fs::set_permissions(&temp, fs::Permissions::from_mode(0o600)).unwrap();
@@ -218,16 +235,16 @@ enum Hook<'a> {
     Answered,
 }
 
-/// Runs `coroutine` as [`MboxClientStd`] does, with `fs` and `locks`,
-/// telling `hook` of every request, without the abort of a failed run.
+/// Runs `coroutine` over [`Mbox`], answered by `locks` and a clock as a
+/// catalogue would, telling `hook` of every request, without the abort
+/// of a failed write.
 fn hooked<F: Future>(
     coroutine: F,
-    fs: &mut FsHost,
     locks: &mut MboxLockHost,
     mut hook: impl FnMut(Hook<'_>) -> bool,
 ) -> F::Output {
     let coroutine = pin!(coroutine);
-    let time = TimeHost::new();
+    let mut time = TimeHostStd::new();
     let mut buffer = ReadBufferNone::default();
     let mut pump = Pump::<Mbox, _, _>::new(coroutine, &mut buffer);
 
@@ -244,10 +261,14 @@ fn hooked<F: Future>(
                 }
 
                 match request {
-                    MboxYield::Fs(ask) => fs.answer(ask, answer),
-                    MboxYield::Locks(ask) => locks.answer(fs, ask, answer),
-                    MboxYield::Now(()) => time.answer_now(answer),
-                    MboxYield::Sleep(duration) => time.answer_sleep(duration, answer),
+                    MboxYield::Fs(ask) => Serve::<Fs, Mbox>::serve(&mut locks.fs, ask, answer),
+                    MboxYield::Locks(ask) => locks.answer(ask, answer),
+                    MboxYield::Now(()) => {
+                        Serve::<Time, Mbox>::serve(&mut time, TimeYield::Now(()), answer)
+                    }
+                    MboxYield::Sleep(duration) => {
+                        Serve::<Time, Mbox>::serve(&mut time, TimeYield::Sleep(duration), answer)
+                    }
                 }
 
                 hook(Hook::Answered);
@@ -282,21 +303,24 @@ fn update_replaced(
     let mbox = MboxFsPath::from(tmp.path().join("box"));
     fs::write(mbox.as_str(), FIRST).unwrap();
 
-    let client = MboxClientStd::new(tmp.path());
-    let index = client.index_sync_by_name("box", None).unwrap().index;
+    let mut disk = OnDisk::new(tmp.path());
+    let index = disk
+        .app
+        .mbox_index_sync_by_name(&disk.session, "box", None)
+        .unwrap()
+        .index;
     let edits = BTreeMap::from([(index.entries[0].id.clone(), MboxEntryUpdateEdit::Remove)]);
     let opts = MboxEntryUpdateOptions {
         chunk_size: Some(16),
         ..Default::default()
     };
 
-    let mut fs_host = FsHost::new();
     let mut locks = MboxLockHost::new();
     let mut replaced = false;
     let mut then = false;
     let update = mbox_entry_update(IO, &mbox, &edits, None, &opts, now());
 
-    let result = hooked(update, &mut fs_host, &mut locks, |hook| {
+    let result = hooked(update, &mut locks, |hook| {
         match hook {
             Hook::Ask(MboxYield::Fs(FsYield::FileWrite(_))) => {
                 then = matches!(when, Replace::Fill);
@@ -326,7 +350,10 @@ fn update_replaced(
 
     assert!(replaced, "{when:?}");
     assert!(!fs::exists(tmp.path().join("box.lock")).unwrap());
-    assert!(!fs_host.release(mbox.as_str()), "the locked file is closed");
+    assert!(
+        !locks.fs.release(mbox.as_str()),
+        "the locked file is closed"
+    );
     (result, fs::read(mbox.as_str()).unwrap(), temps(tmp.path()))
 }
 
@@ -369,12 +396,12 @@ fn a_replacement_during_a_locked_append_leaves_the_new_file_whole() {
         ..Default::default()
     }];
     let opts = MboxEntryAppendOptions::default();
-    let mut fs_host = FsHost::new();
+
     let mut locks = MboxLockHost::new();
     let mut locked = false;
     let append = mbox_entry_append(IO, &mbox, &items, &opts, now());
 
-    let result = hooked(append, &mut fs_host, &mut locks, |hook| {
+    let result = hooked(append, &mut locks, |hook| {
         match hook {
             Hook::Ask(MboxYield::Locks(MboxLocksYield::FcntlLock(_))) => locked = true,
             Hook::Answered if locked => {
@@ -405,20 +432,23 @@ fn an_interrupted_rewrite_names_its_temp_file() {
     let mbox = MboxFsPath::from(tmp.path().join("box"));
     fs::write(mbox.as_str(), FIRST).unwrap();
 
-    let client = MboxClientStd::new(tmp.path());
-    let index = client.index_sync_by_name("box", None).unwrap().index;
+    let mut disk = OnDisk::new(tmp.path());
+    let index = disk
+        .app
+        .mbox_index_sync_by_name(&disk.session, "box", None)
+        .unwrap()
+        .index;
     let edits = BTreeMap::from([(index.entries[0].id.clone(), MboxEntryUpdateEdit::Remove)]);
     let opts = MboxEntryUpdateOptions {
         chunk_size: Some(16),
         ..Default::default()
     };
 
-    let mut fs_host = FsHost::new();
     let mut locks = MboxLockHost::new();
     let mut temp_written = false;
     let update = mbox_entry_update(IO, &mbox, &edits, None, &opts, now());
 
-    let result = hooked(update, &mut fs_host, &mut locks, |hook| match hook {
+    let result = hooked(update, &mut locks, |hook| match hook {
         Hook::Ask(MboxYield::Fs(FsYield::FileWriteRange(params)))
             if params.path.contains(".io-mbox-") =>
         {
@@ -430,7 +460,7 @@ fn an_interrupted_rewrite_names_its_temp_file() {
     });
 
     let err = result.unwrap_err();
-    locks.abort(&mut fs_host);
+    locks.abort();
 
     let temps = temps(tmp.path());
     assert_eq!(temps.len(), 1, "the temporary file is left");
@@ -451,10 +481,12 @@ fn a_huge_stale_age_never_breaks_a_fresh_dotlock() {
     fs::write(tmp.path().join("box"), FIRST).unwrap();
     fs::write(tmp.path().join("box.lock"), b"1").unwrap();
 
-    let mut client = MboxClientStd::new(tmp.path());
-    client.lock.stale_secs = Some(u64::MAX);
-    client.lock.timeout_secs = Some(0);
-    let result = client.entry_append_by_name("box", vec![Default::default()]);
+    let mut disk = OnDisk::new(tmp.path());
+    disk.session.lock.stale_secs = Some(u64::MAX);
+    disk.session.lock.timeout_secs = Some(0);
+    let result =
+        disk.app
+            .mbox_entry_append_by_name(&disk.session, "box", vec![Default::default()], now());
 
     assert!(result.unwrap_err().lock_busy().is_some());
     assert_eq!(fs::read(tmp.path().join("box.lock")).unwrap(), b"1");
@@ -469,8 +501,8 @@ fn a_root_that_is_a_file_fails_to_list() {
     let root = tmp.path().join("mbox");
     fs::write(&root, FIRST).unwrap();
 
-    let client = MboxClientStd::new(root.as_path());
-    let result = client.mbox_list_readable();
+    let mut disk = OnDisk::new(root.as_path());
+    let result = disk.app.mbox_list_readable(&disk.session);
     assert!(
         matches!(
             &result,
@@ -494,8 +526,7 @@ fn a_busy_lock_is_found_under_any_write() {
         MboxClientError::EntryAppend(append.clone()),
         MboxClientError::EntryMove(MboxEntryMoveError::Copy(MboxEntryCopyError::Append(append))),
         MboxClientError::EntryMove(MboxEntryMoveError::Update(update)),
-        MboxClientError::MboxDelete(MboxDeleteError::Lock(busy.clone())),
-        MboxClientError::LockAcquire(busy),
+        MboxClientError::MboxDelete(MboxDeleteError::Lock(busy)),
     ];
     for err in errs {
         assert!(err.lock_busy().is_some(), "{err}");
@@ -516,11 +547,10 @@ fn a_busy_lock_is_found_under_any_write() {
 /// Runs `coroutine` as [`hooked`] does, another program replacing the
 /// mbox at `path` with [`REPLACEMENT`] once its fcntl lock is taken.
 fn replaced_once_locked<F: Future>(coroutine: F, path: &MboxFsPath) -> F::Output {
-    let mut fs_host = FsHost::new();
     let mut locks = MboxLockHost::new();
     let mut locked = false;
 
-    hooked(coroutine, &mut fs_host, &mut locks, |hook| {
+    hooked(coroutine, &mut locks, |hook| {
         match hook {
             Hook::Ask(MboxYield::Locks(MboxLocksYield::FcntlLock(locking))) => {
                 locked = locking == path.as_str();
@@ -553,9 +583,10 @@ fn a_replaced_mbox_is_found_under_any_write() {
     };
     fill();
 
-    let client = MboxClientStd::new(tmp.path());
-    let entries = client
-        .index_sync_by_name("src", None)
+    let mut disk = OnDisk::new(tmp.path());
+    let entries = disk
+        .app
+        .mbox_index_sync_by_name(&disk.session, "src", None)
         .unwrap()
         .index
         .entries;
@@ -651,7 +682,6 @@ fn a_replaced_mbox_is_found_under_any_write() {
 /// the first 16-byte read of each scan: every pass finds the part it
 /// scanned changed.
 fn changing_on_every_pass<F: Future>(coroutine: F, path: &MboxFsPath) -> F::Output {
-    let mut fs_host = FsHost::new();
     let mut locks = MboxLockHost::new();
     let mut file = fs::OpenOptions::new()
         .write(true)
@@ -660,7 +690,7 @@ fn changing_on_every_pass<F: Future>(coroutine: F, path: &MboxFsPath) -> F::Outp
     let mut sender = b'a';
     let mut scanning = false;
 
-    hooked(coroutine, &mut fs_host, &mut locks, |hook| {
+    hooked(coroutine, &mut locks, |hook| {
         match hook {
             Hook::Ask(ask) => {
                 scanning = matches!(
@@ -692,9 +722,10 @@ fn a_changing_mbox_is_found_under_any_sync() {
     fs::write(src.as_str(), FIRST).unwrap();
     fs::write(dst.as_str(), FIRST).unwrap();
 
-    let client = MboxClientStd::new(tmp.path());
-    let entries = client
-        .index_sync_by_name("src", None)
+    let mut disk = OnDisk::new(tmp.path());
+    let entries = disk
+        .app
+        .mbox_index_sync_by_name(&disk.session, "src", None)
         .unwrap()
         .index
         .entries;
@@ -753,7 +784,10 @@ fn a_changing_mbox_is_found_under_any_sync() {
     );
     assert_eq!(err.mbox_changing(), Some(&src));
 
-    let err = client.index_sync_by_name("missing", None).unwrap_err();
+    let err = disk
+        .app
+        .mbox_index_sync_by_name(&disk.session, "missing", None)
+        .unwrap_err();
     assert!(
         matches!(
             &err,
@@ -777,10 +811,11 @@ fn a_listing_leaves_out_files_that_are_no_mbox() {
     fs::write(root.join("README"), b"read me\n").unwrap();
     fs::write(root.join("spool"), b"not yet").unwrap();
 
-    let mut client = MboxClientStd::new(root);
-    client.store.inbox = Some(MboxFsPath::from(root.join("spool")));
-    let names: Vec<String> = client
-        .mbox_list_readable()
+    let mut disk = OnDisk::new(root);
+    disk.session.store.inbox = Some(MboxFsPath::from(root.join("spool")));
+    let names: Vec<String> = disk
+        .app
+        .mbox_list_readable(&disk.session)
         .unwrap()
         .into_iter()
         .map(|mbox| mbox.name.to_string())
@@ -795,7 +830,183 @@ fn a_listing_leaves_out_a_spool_that_is_a_directory() {
     fs::create_dir(&root).unwrap();
     fs::create_dir(tmp.path().join("spool")).unwrap();
 
-    let mut client = MboxClientStd::new(root.as_path());
-    client.store.inbox = Some(MboxFsPath::from(tmp.path().join("spool")));
-    assert!(client.mbox_list_readable().unwrap().is_empty());
+    let mut disk = OnDisk::new(root.as_path());
+    disk.session.store.inbox = Some(MboxFsPath::from(tmp.path().join("spool")));
+    assert!(
+        disk.app
+            .mbox_list_readable(&disk.session)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+/// The lock host of a catalogue, telling the temporary file a rewrite
+/// created, and interrupting the ranged writes when asked.
+mod watched {
+    use std::fs;
+
+    use io_free::{
+        app::{self, Serve},
+        buffer::HostBuffers,
+        fs::{FsError, FsYield, file::FsFileWriteRange},
+        pump::Answer,
+        slot,
+        vocab::Yields,
+    };
+    use io_mbox::{
+        client::MboxClientIo,
+        lock::{MboxFs, MboxFsYield, host::MboxLockHost},
+        path::MboxFsPath,
+    };
+
+    #[derive(Default)]
+    pub struct Watched {
+        pub inner: MboxLockHost,
+        pub temp: Option<(MboxFsPath, u32)>,
+        pub interrupt_writes: bool,
+    }
+
+    impl app::Module<'_> for Watched {
+        type Vocab = MboxFs;
+        type View = ();
+
+        fn new((): ()) -> Self {
+            Self::default()
+        }
+    }
+
+    impl<V: MboxClientIo> Serve<MboxFs, V> for Watched {
+        fn serve<B: HostBuffers>(&mut self, ask: MboxFsYield, answer: Answer<'_, V, B>) {
+            let created = match &ask {
+                MboxFsYield::Fs(FsYield::FileWrite(params)) => Some(params.path.clone()),
+                MboxFsYield::Fs(FsYield::FileWriteRange(_)) if self.interrupt_writes => {
+                    let reply = Err(FsError::Interrupted);
+                    return answer.reply(<V as Yields<FsFileWriteRange>>::reply(reply));
+                }
+                _ => None,
+            };
+
+            self.inner.serve(ask, answer);
+
+            if let Some(created) = created
+                && let Ok(meta) = fs::metadata(&created)
+            {
+                self.temp = Some((MboxFsPath::new(created), crate::mode(&meta)));
+            }
+        }
+    }
+
+    pub type Module<'a> = Watched;
+
+    pub type Slot = slot::Fs;
+}
+
+/// A catalogue over [`watched`].
+mod watching {
+    io_free::app! {
+        fs: crate::watched;
+        time: io_free_hosts::time::std;
+    }
+}
+
+#[cfg(unix)]
+fn mode(meta: &fs::Metadata) -> u32 {
+    std::os::unix::fs::PermissionsExt::mode(&meta.permissions())
+}
+
+#[cfg(not(unix))]
+fn mode(_meta: &fs::Metadata) -> u32 {
+    0o600
+}
+
+/// Removes the first message of the mailbox `name` with the update
+/// command, and gives the temporary file the rewrite created with its
+/// mode, read right after its creation.
+fn temp_of(app: &mut watching::App<'_>, session: &MboxSession, name: &str) -> (MboxFsPath, u32) {
+    let index = app.mbox_index_sync_by_name(session, name, None);
+    let index = index.unwrap().index;
+    let edits = BTreeMap::from([(index.entries[0].id.clone(), MboxEntryUpdateEdit::Remove)]);
+
+    let updated = app.mbox_entry_update_by_name(session, name, edits, None, now());
+    updated.unwrap();
+
+    app.modules.fs.temp.take().unwrap()
+}
+
+#[cfg(unix)]
+#[test]
+fn a_temp_file_is_private_and_beside_its_mbox() {
+    let tmp = tempdir().unwrap();
+    fs::write(tmp.path().join("box"), MBOX).unwrap();
+    let mut app = watching::App::new(&());
+    let mut session = MboxSession::new(tmp.path());
+
+    let (beside, mode) = temp_of(&mut app, &session, "box");
+    let mbox = session.mbox_resolve("box").unwrap();
+    assert_eq!(beside.parent(), mbox.parent());
+    assert!(beside.file_name().unwrap().starts_with(".io-mbox-"));
+    assert_eq!(mode & 0o777, 0o600);
+    assert!(
+        !fs::exists(beside.as_str()).unwrap(),
+        "removed once copied back"
+    );
+
+    let dir = tmp.path().join("elsewhere");
+    fs::create_dir(&dir).unwrap();
+    session.temp_dir = Some(MboxFsPath::from(dir.as_path()));
+    let (elsewhere, _) = temp_of(&mut app, &session, "box");
+    assert_eq!(elsewhere.parent(), Some(MboxFsPath::from(dir.as_path())));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_temp_file_falls_back_to_the_system_directory() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempdir().unwrap();
+    let spool = tmp.path().join("spool");
+    fs::create_dir(&spool).unwrap();
+    fs::write(spool.join("box"), MBOX).unwrap();
+    let read_only = fs::Permissions::from_mode(0o555);
+    fs::set_permissions(&spool, read_only).unwrap();
+
+    let mut app = watching::App::new(&());
+    let mut session = MboxSession::new(spool.as_path());
+    session.lock.skip_dotlock = true;
+    session.temp_fallback_dir = Some(MboxFsPath::from(env::temp_dir()));
+    let probe = fs::write(spool.join("probe"), b"");
+    let (temp, _) = temp_of(&mut app, &session, "box");
+    fs::set_permissions(&spool, fs::Permissions::from_mode(0o755)).unwrap();
+
+    if probe.is_err() {
+        assert!(Path::new(temp.as_str()).starts_with(env::temp_dir()));
+    }
+}
+
+/// A write command whose coroutine was interrupted, its locks left
+/// taken, asks the host to drop them: the dotlock is gone, the locked
+/// file closed, and the next write takes the locks again.
+#[test]
+fn a_failed_write_command_drops_the_locks_it_left() {
+    let tmp = tempdir().unwrap();
+    fs::write(tmp.path().join("box"), FIRST).unwrap();
+    let mut app = watching::App::new(&());
+    let session = MboxSession::new(tmp.path());
+    let mbox = session.mbox_resolve("box").unwrap();
+    let item = || MboxEntryAppendItem {
+        contents: b"Subject: five\n\nbody five\n".to_vec(),
+        ..Default::default()
+    };
+
+    app.modules.fs.interrupt_writes = true;
+    let err = app
+        .mbox_entry_append_by_name(&session, "box", vec![item()], now())
+        .unwrap_err();
+    assert!(Error::source(&err).is_some(), "{err:?}");
+    assert!(!fs::exists(tmp.path().join("box.lock")).unwrap());
+    assert!(!app.modules.fs.inner.fs.release(mbox.as_str()), "closed");
+
+    app.modules.fs.interrupt_writes = false;
+    let appended = app.mbox_entry_append_by_name(&session, "box", vec![item()], now());
+    assert_eq!(appended.unwrap().len(), 1);
 }
