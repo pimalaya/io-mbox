@@ -20,7 +20,7 @@ use io_free::{
             FsFileTruncate, FsFileTruncateParams, FsFileWrite, FsFileWriteMode, FsFileWriteParams,
             FsFileWriteRange, FsFileWriteRangeParams,
         },
-        path::{FsKind, FsMeta, FsPathCanonicalize, FsPathMeta, FsPathPair, FsPathRename},
+        path::{FsKind, FsMeta, FsPath, FsPathCanonicalize, FsPathMeta, FsPathPair, FsPathRename},
     },
     io::Io,
     pump::{Pump, PumpState},
@@ -206,10 +206,15 @@ fn bytes(reply: Reply) -> Result<Vec<u8>, FsError> {
     }
 }
 
+/// The text of a path a coroutine asked, built from text.
+fn text(path: &FsPath) -> String {
+    path.to_str().expect("an mbox path is valid UTF-8").into()
+}
+
 fn fs(ask: FsYield, answer: &mut impl FnMut(Ask) -> Reply, a: Answer<'_, '_>) {
     match ask {
         FsYield::FileRead(path) => {
-            let reply = bytes(answer(Ask::FileRead(path)));
+            let reply = bytes(answer(Ask::FileRead(text(&path))));
             a.reply(<Mbox as Yields<FsFileRead>>::reply(reply));
         }
         FsYield::FileWrite(FsFileWriteParams {
@@ -284,7 +289,7 @@ fn fs(ask: FsYield, answer: &mut impl FnMut(Ask) -> Reply, a: Answer<'_, '_>) {
             a.reply(<Mbox as Yields<FsPathRename>>::reply(reply));
         }
         FsYield::PathMeta(path) => {
-            let reply = match answer(Ask::Meta(path)) {
+            let reply = match answer(Ask::Meta(text(&path))) {
                 Reply::Meta(meta) => Ok(meta),
                 Reply::Fail(err) => Err(err),
                 reply => panic!("expected metadata, got {reply:?}"),
