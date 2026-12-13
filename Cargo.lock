@@ -249,10 +249,12 @@ dependencies = [
 [[package]]
 name = "io-free"
 version = "0.1.0"
+source = "git+https://github.com/pimalaya/io-free?branch=master#15e338afe70df6271f0eeb95139e24cfd3bb385b"
 
 [[package]]
 name = "io-free-hosts"
 version = "0.1.0"
+source = "git+https://github.com/pimalaya/io-free-hosts?branch=master#244120c8b8e2e97c5fcf6dda0f41528c75470221"
 dependencies = [
  "io-free",
  "log",
@@ -591,15 +593,3 @@ checksum = "ae137229bcbd6cdf0f7b80a31df61766145077ddf49416a728b02cb3921ff3fc"
 dependencies = [
  "windows-link",
 ]
-
-[[patch.unused]]
-name = "io-http"
-version = "0.9.0"
-
-[[patch.unused]]
-name = "io-oauth"
-version = "0.8.0"
-
-[[patch.unused]]
-name = "io-socks"
-version = "0.1.0"
