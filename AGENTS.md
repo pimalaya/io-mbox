@@ -38,7 +38,7 @@ Check the structure yourself against the strict rules (CAIRN.md §8): a discover
 
 - Run every cargo command through the nix devshell: `nix develop --command cargo <...>`.
 - Run `cargo fmt` on the crate after finishing code changes.
-- The crate is unconditionally `no_std`; the `client` feature holds the `MboxRun` and `MboxRunAsync` commands, their error and the `MboxSession`, with no std; `std` brings `MboxLockHost`, the filesystem module of a catalogue answering the filesystem (through io-free-hosts' `FsHostStd`) and the lock requests. The crate ships no client building its own host. Coroutines stay I/O-free.
+- The crate is unconditionally `no_std`; the `client` feature holds the `MboxRun` and `MboxRunAsync` commands, their error and the `MboxSession`, with no std; `std` brings `MboxLockHost`, the filesystem module of a catalogue answering the filesystem (through io-fs-std's `FsHostStd`) and the lock requests. The crate ships no client building its own host. Coroutines stay I/O-free.
 - Never adjust production code to fit a test: adjust the test to match correct behaviour.
 - No em dashes in prose, per the Pimalaya guidelines.
 - A user-facing change also lands in CHANGELOG.md, which is a release-scoped roll-up over the Cairn log, not a replacement for it.

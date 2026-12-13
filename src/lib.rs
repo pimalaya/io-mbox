@@ -47,11 +47,11 @@
 //!
 //! ## Requests
 //!
-//! Files go through io-free's filesystem group ([`io_free::fs`]), one path
+//! Files go through io-fs's filesystem group ([`io_fs`]), one path
 //! per request: ranged reads and writes, truncation, metadata, renames.
 //! The locks are this crate's own group ([`lock::MboxLocks`]), and a
-//! writer waits between two attempts at a busy lock with io-free's
-//! [`TimeSleep`](io_free::time::TimeSleep). The wall clock is a parameter
+//! writer waits between two attempts at a busy lock with io-time's
+//! [`TimeSleep`](io_time::TimeSleep). The wall clock is a parameter
 //! of every write, the time since the Unix epoch, never asked.
 //!
 //! ## Commands
@@ -61,9 +61,9 @@
 //! name through a [`client::MboxSession`], failing with
 //! [`client::error::MboxClientError`]. The crate ships no client
 //! building its own host: an application names
-//! [`lock::host::MboxLockHost`] (`std` feature), io-free-hosts' filesystem
+//! [`lock::host::MboxLockHost`] (`std` feature), io-fs-std's filesystem
 //! module with the locks beside it, as its filesystem module, and a time
-//! module such as io-free-hosts' own.
+//! module such as io-time-std's.
 //!
 //! ## Memory
 //!
@@ -82,7 +82,7 @@
 //! ## Features
 //!
 //! The coroutines are always present and need no feature. `client` adds
-//! the commands, `std` the lock host over io-free-hosts,
+//! the commands, `std` the lock host over io-fs-std,
 //! `parser` pulls in mail-parser to expose
 //! [`entry::MboxFullEntry::parsed`], and `serde` derives serde for the
 //! index and its entries, so a caller can persist them.

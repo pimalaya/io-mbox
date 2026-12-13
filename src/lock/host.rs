@@ -1,7 +1,7 @@
 //! # Lock host
 //!
 //! [`MboxLockHost`], the blocking filesystem module of a catalogue running
-//! io-mbox: io-free-hosts' [`FsHostStd`] answering io-free's filesystem
+//! io-mbox: io-fs-std's [`FsHostStd`] answering io-fs's filesystem
 //! group, beside the answers to the lock requests of [`crate::lock`].
 //!
 //! The lock requests route to the filesystem slot ([`MboxFs`]): the fcntl
@@ -10,12 +10,12 @@
 //! locked, and released by closing it ([`FsHostStd::release`]): closing
 //! any descriptor drops a classic POSIX lock, whatever its kind. One
 //! module so holds both. An application names it in its catalogue in
-//! place of io-free-hosts' own filesystem module:
+//! place of io-fs-std's own filesystem module:
 //!
 //! ```rust,ignore
 //! io_free::app! {
 //!     fs: io_mbox::lock::host;
-//!     time: io_free_hosts::time::std;
+//!     time: io_time_std;
 //! }
 //! ```
 //!
@@ -48,12 +48,11 @@ use std::{
 use io_free::{
     app::{self, Serve},
     buffer::HostBuffers,
-    fs::{Fs, FsError, FsIo},
     pump::Answer,
-    slot,
     vocab::Yields,
 };
-use io_free_hosts::fs::std::FsHostStd;
+use io_fs::{Fs, FsError, FsIo, FsSlot};
+use io_fs_std::FsHostStd;
 use log::{trace, warn};
 
 use crate::lock::{
@@ -287,7 +286,7 @@ impl app::Module<'_> for MboxLockHost {
     }
 }
 
-/// Serves io-free's filesystem group with [`Self::fs`], and the lock group.
+/// Serves io-fs's filesystem group with [`Self::fs`], and the lock group.
 impl<V> Serve<MboxFs, V> for MboxLockHost
 where
     V: FsIo
@@ -310,7 +309,7 @@ where
 pub type Module<'a> = MboxLockHost;
 
 /// Its slot.
-pub type Slot = slot::Fs;
+pub type Slot = FsSlot;
 
 /// An mbox this host locked with fcntl.
 #[derive(Debug)]

@@ -68,8 +68,8 @@ mod sync {
     }
 
     fn reply(meta: MboxFileMeta) -> Reply {
-        Reply::Meta(io_free::fs::path::FsMeta {
-            kind: io_free::fs::path::FsKind::File,
+        Reply::Meta(io_fs::path::FsMeta {
+            kind: io_fs::path::FsKind::File,
             len: meta.size,
             modified: None,
             inode: meta.inode,
@@ -188,7 +188,7 @@ mod sync {
                     reads.push((offset, len));
                     match reads.len() {
                         1 => Reply::Bytes(b"tail".to_vec()),
-                        _ => Reply::Fail(io_free::fs::FsError::Interrupted),
+                        _ => Reply::Fail(io_fs::FsError::Interrupted),
                     }
                 }
                 ask => panic!("unexpected {ask:?}"),
@@ -206,9 +206,7 @@ mod sync {
         let path = MboxFsPath::new("x");
         let opts = MboxIndexSyncOptions::default();
         let sync = mbox_index_sync(IO, &path, None, &opts);
-        let err = host(sync, |_| {
-            Reply::Fail(io_free::fs::FsError::PermissionDenied)
-        });
+        let err = host(sync, |_| Reply::Fail(io_fs::FsError::PermissionDenied));
         assert!(matches!(err, Err(MboxIndexSyncError::Fs(err)) if err.path.as_str() == "x"));
     }
 
@@ -229,8 +227,8 @@ mod sync {
         };
         let sync = mbox_index_sync(IO, &path, None, &opts);
         let out = host(sync, |ask| match ask {
-            Ask::Meta(_) => Reply::Meta(io_free::fs::path::FsMeta {
-                kind: io_free::fs::path::FsKind::File,
+            Ask::Meta(_) => Reply::Meta(io_fs::path::FsMeta {
+                kind: io_fs::path::FsKind::File,
                 len: file.len() as u64,
                 modified: Some(core::time::Duration::from_secs(version)),
                 inode: 0,

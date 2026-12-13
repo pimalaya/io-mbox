@@ -16,7 +16,7 @@
 //!
 //! io_free::app! {
 //!     fs: io_mbox::lock::host;
-//!     time: io_free_hosts::time::std;
+//!     time: io_time_std;
 //! }
 //!
 //! let mut app = App::new(&());
@@ -38,7 +38,8 @@ use core::{error::Error, fmt};
 
 use alloc::{string::String, vec::Vec};
 
-use io_free::{fs::file::FsFileReadRange, io::Io, vocab::Yields};
+use io_free::{io::Io, vocab::Yields};
+use io_fs::file::FsFileReadRange;
 use log::{debug, trace};
 
 use crate::{

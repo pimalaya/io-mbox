@@ -4,7 +4,9 @@
 
 use core::{error::Error, fmt, time::Duration};
 
-use io_free::{fs::FsError, io::Io, time::TimeInterrupted};
+use io_free::io::Io;
+use io_fs::FsError;
+use io_time::{TimeAsk, TimeInterrupted};
 use log::{debug, trace};
 
 use crate::{

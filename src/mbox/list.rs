@@ -19,14 +19,11 @@ use core::{error::Error, fmt};
 
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use io_free::{
-    fs::{
-        FsError,
-        dir::FsDirRead,
-        path::{FsKind, FsPathCanonicalize, FsPathMeta},
-    },
-    io::Io,
-    vocab::Yields,
+use io_free::{io::Io, vocab::Yields};
+use io_fs::{
+    FsAsk, FsError,
+    dir::FsDirRead,
+    path::{FsKind, FsPathCanonicalize, FsPathMeta},
 };
 use log::{debug, trace};
 

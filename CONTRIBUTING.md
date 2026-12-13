@@ -17,7 +17,7 @@ The I/O-free coroutines are the featureless no_std core; every cargo feature onl
 
 - no default features: the pure no_std core, no std, no filesystem, no parser.
 - client: the `MboxRun` and `MboxRunAsync` commands, their error and the `MboxSession`, still no_std; the crate builds no host.
-- std: the lock host, the filesystem module of a catalogue (io-free-hosts' `FsHostStd` with the locks beside it), with fcntl locks through libc on Unix.
+- std: the lock host, the filesystem module of a catalogue (io-fs-std's `FsHostStd` with the locks beside it), with fcntl locks through libc on Unix.
 - parser: mail-parser support exposing the parsed-entry helper.
 - serde: serde support for the index and its entries.
 - all features: the default set, plus anything gated behind docsrs.

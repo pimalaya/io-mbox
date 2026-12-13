@@ -8,7 +8,7 @@
 //! dotlock while a long rewrite runs, and a release leaves alone a
 //! dotlock another writer replaced.
 //!
-//! The locks are this crate's own requests, not io-free's filesystem
+//! The locks are this crate's own requests, not io-fs's filesystem
 //! group: what a dotlock holds (the pid of the process), how a writer
 //! tells its own dotlock from another's, and which fcntl lock conflicts
 //! with an MTA's are mbox matters. They form a group of their own,
@@ -37,13 +37,13 @@ use alloc::string::String;
 use io_free::{
     buffer::HostBuffers,
     forward::{self, Forward},
-    fs::{FsError, FsFallible},
     io::Io,
     pump::Answer,
-    slot::{self, Route},
+    slot::Route,
     vocab,
-    vocab::{Request, Yields},
+    vocab::{Fallible, Request, Yields},
 };
+use io_fs::{FsError, FsSlot};
 
 use crate::{
     coroutine::{MboxFsError, MboxReadTick, interrupted},
@@ -192,7 +192,9 @@ impl Forward for MboxLocksAbort {
 macro_rules! mbox_lock_requests {
     ($($q:ty),* $(,)?) => {
         $(
-            impl FsFallible for $q {
+            impl Fallible for $q {
+                type Error = FsError;
+
                 fn fail<'a>(err: FsError) -> Self::Output<'a> {
                     Err(err)
                 }
@@ -239,7 +241,7 @@ vocab! {
 
 vocab! {
     MboxFs, MboxFsYield, MboxFsOutput {
-        Fs(group io_free::fs_group),
+        Fs(group io_fs::fs_group),
         Locks(group crate::mbox_locks_group),
     }
 }
@@ -251,7 +253,7 @@ macro_rules! route_fs {
     ($($q:ty),* $(,)?) => {
         $(
             impl Route for $q {
-                type Slot = slot::Fs;
+                type Slot = FsSlot;
             }
         )*
     };
@@ -268,14 +270,13 @@ route_fs!(
 
 /// The [`MboxLocks`] group of requests, for a vocabulary entry.
 ///
-/// Embedded by an entry written `Locks(group io_mbox::mbox_locks_group)`;
-/// the vocabulary's crate names io-free `io_free`.
+/// Embedded by an entry written `Locks(group io_mbox::mbox_locks_group)`.
 #[macro_export]
 macro_rules! mbox_locks_group {
     (@yield) => { $crate::lock::MboxLocksYield };
     (@output $a:lifetime) => { $crate::lock::MboxLocksOutput<$a> };
-    (@embed $($args:tt)*) => {
-        ::io_free::vocab!(@embed $crate::lock::MboxLocks, [
+    (@embed $io:tt, $($args:tt)*) => {
+        $io::vocab!(@embed $crate::lock::MboxLocks, [
             $crate::lock::MboxDotlockCreate,
             $crate::lock::MboxDotlockRefresh,
             $crate::lock::MboxDotlockRemove,

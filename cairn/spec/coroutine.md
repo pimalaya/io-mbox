@@ -10,7 +10,7 @@ How a coroutine asks its host for files, locks and time, and what it does when a
 
 ### Requirement: Coroutines are io-free futures over the filesystem group
 
-Every coroutine SHALL be an `async fn` over io-free, bounded by the requests it asks, never by a concrete vocabulary. Files SHALL go through io-free's filesystem group, one path per request; the locks SHALL be this crate's own group, `MboxLocks`; a wait SHALL be io-free's `TimeSleep`. Every failure of a request SHALL reach the coroutine that asked, as a `Result` over `FsError`, and its error SHALL name the path and keep the host's error as its source.
+Every coroutine SHALL be an `async fn` over io-free, bounded by the requests it asks, never by a concrete vocabulary. Files SHALL go through io-fs's filesystem group, one path per request; the locks SHALL be this crate's own group, `MboxLocks`; a wait SHALL be io-time's `TimeSleep`. Every failure of a request SHALL reach the coroutine that asked, as a `Result` over `FsError`, and its error SHALL name the path and keep the host's error as its source.
 
 ### Requirement: The wall clock is a parameter
 

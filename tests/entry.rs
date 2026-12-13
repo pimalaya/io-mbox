@@ -12,7 +12,7 @@ mod append {
 
     use alloc::vec::Vec;
 
-    use io_free::fs::FsError;
+    use io_fs::FsError;
 
     use io_mbox::{
         entry::{MboxEntry, append::*},
@@ -246,7 +246,7 @@ From MAILER-DAEMON Thu Jan  1 00:00:00 1970\nSubject: y\n\nno newline\n\n"
         assert!(matches!(result, Err(MboxEntryAppendError::Fs(_))));
     }
 
-    /// The host says the mbox was replaced behind the locks with io-free's
+    /// The host says the mbox was replaced behind the locks with io-fs's
     /// own variant, no std error behind it.
     #[test]
     fn a_write_refused_as_replaced_reports_the_mbox_replaced() {
@@ -403,7 +403,7 @@ mod r#move {
 
     use alloc::vec::Vec;
 
-    use io_free::fs::path::{FsKind, FsMeta};
+    use io_fs::path::{FsKind, FsMeta};
 
     use io_mbox::{entry::r#move::*, lock::MboxLockOptions, path::MboxFsPath, scan::MboxScanner};
 
@@ -471,7 +471,7 @@ mod update {
 
     use alloc::{collections::BTreeMap, string::String, vec::Vec};
 
-    use io_free::fs::{FsError, file::FsFileWriteMode};
+    use io_fs::{FsError, file::FsFileWriteMode};
 
     use io_mbox::{
         entry::{MboxEntry, update::*},
@@ -1025,7 +1025,7 @@ body three
         assert_eq!(fs.mbox(), MBOX);
     }
 
-    /// The host says the mbox was replaced behind the locks with io-free's
+    /// The host says the mbox was replaced behind the locks with io-fs's
     /// own variant, no std error behind it: a write refused so wrote
     /// nothing, and the temporary file is not kept.
     #[test]

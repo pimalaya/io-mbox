@@ -1,7 +1,7 @@
 //! # On-disk catalogue
 //!
-//! [`OnDisk`]: a catalogue over io-mbox's lock host and io-free-hosts'
-//! std time module, and the session of a store rooted in a temporary
+//! [`OnDisk`]: a catalogue over io-mbox's lock host and io-time-std's
+//! time module, and the session of a store rooted in a temporary
 //! directory.
 
 #![allow(dead_code)]
@@ -15,7 +15,7 @@ use io_mbox::{client::MboxSession, path::MboxFsPath};
 
 io_free::app! {
     fs: io_mbox::lock::host;
-    time: io_free_hosts::time::std;
+    time: io_time_std;
 }
 
 /// The catalogue the commands run on, and the session they are lent.

@@ -25,7 +25,7 @@
 //! wrote), and the host removes it, which the lock host's abort does not.
 //!
 //! A host refusing a request because another program replaced the mbox
-//! behind the locks (io-free-hosts' `FsHostStd` does) stops the rewrite:
+//! behind the locks (io-fs-std's `FsHostStd` does) stops the rewrite:
 //! nothing more is written, the locks are released, and the rewrite fails
 //! as [`MboxEntryUpdateError::Replaced`], the temporary file kept exactly
 //! when the copy back wrote.
@@ -54,7 +54,7 @@
 //!
 //! io_free::app! {
 //!     fs: io_mbox::lock::host;
-//!     time: io_free_hosts::time::std;
+//!     time: io_time_std;
 //! }
 //!
 //! let mut app = App::new(&());
@@ -84,12 +84,10 @@ use alloc::{
     vec::Vec,
 };
 
-use io_free::{
-    fs::{
-        FsError, FsIo,
-        file::{FsFileWriteMode, FsFileWriteParams},
-    },
-    io::Io,
+use io_free::io::Io;
+use io_fs::{
+    FsAsk, FsError, FsIo,
+    file::{FsFileWriteMode, FsFileWriteParams},
 };
 use log::{debug, trace};
 

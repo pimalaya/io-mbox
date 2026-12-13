@@ -12,7 +12,7 @@ mod acquire {
 
     use alloc::{string::ToString, vec::Vec};
 
-    use io_free::fs::{
+    use io_fs::{
         FsError,
         path::{FsKind, FsMeta},
     };
@@ -234,7 +234,7 @@ mod acquire {
 }
 
 mod release {
-    use io_free::fs::FsError;
+    use io_fs::FsError;
 
     use io_mbox::{
         lock::{MboxLock, release::*},
@@ -306,6 +306,7 @@ mod host {
     };
 
     use io_free::run::Run;
+    use io_fs::FsAsk;
     use io_mbox::lock::host::MboxLockHost;
     use tempfile::tempdir;
 

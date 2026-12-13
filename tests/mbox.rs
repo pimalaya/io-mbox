@@ -10,7 +10,7 @@ mod scripted;
 mod create {
     use alloc::vec::Vec;
 
-    use io_free::fs::{FsError, file::FsFileWriteMode};
+    use io_fs::{FsError, file::FsFileWriteMode};
 
     use io_mbox::{mbox::create::*, path::MboxFsPath};
 
@@ -51,7 +51,7 @@ mod create {
 mod delete {
     use core::time::Duration;
 
-    use io_free::fs::FsError;
+    use io_fs::FsError;
 
     use io_mbox::{lock::MboxLockOptions, mbox::delete::*, path::MboxFsPath};
 
@@ -118,7 +118,7 @@ mod delete {
 mod list {
     use alloc::{collections::BTreeMap, string::ToString, vec::Vec};
 
-    use io_free::fs::{dir::FsDirEntry, path::FsKind};
+    use io_fs::{dir::FsDirEntry, path::FsKind};
 
     use io_mbox::{mbox::list::*, path::MboxFsPath, store::MboxStore};
 
@@ -246,7 +246,7 @@ mod list {
             (Ask::Canonicalize("".into()), Reply::not_found()),
             (
                 Ask::DirRead("".into()),
-                Reply::Fail(io_free::fs::FsError::PermissionDenied),
+                Reply::Fail(io_fs::FsError::PermissionDenied),
             ),
         ];
         let result = script(mbox_list(IO, &store), &steps);

@@ -19,7 +19,7 @@ rustdoc-args = ["--cfg", "docsrs"]
 [features]
 default = ["client", "parser", "serde", "std"]
 client = []
-std = ["dep:io-free-hosts", "dep:libc", "io-free-hosts/fs", "io-free-hosts/std"]
+std = ["dep:io-fs-std", "dep:libc"]
 parser = ["dep:mail-parser"]
 serde = ["dep:serde", "mail-parser?/serde"]
 
@@ -50,13 +50,16 @@ required-features = ["client", "std"]
 
 [dev-dependencies]
 env_logger = "0.11"
-io-free-hosts = { version = "0.1", default-features = false, features = ["std", "fs", "time"] }
+io-fs-std = { version = "0.1", default-features = false }
+io-time-std = { version = "0.1", default-features = false }
 mail-parser = "0.11"
 tempfile = "3.20"
 
 [dependencies]
 io-free = { version = "0.1", default-features = false }
-io-free-hosts = { version = "0.1", default-features = false, optional = true }
+io-fs = { version = "0.1", default-features = false }
+io-fs-std = { version = "0.1", default-features = false, optional = true }
+io-time = { version = "0.1", default-features = false }
 log = { version = "0.4", default-features = false }
 mail-parser = { version = "0.11", default-features = false, optional = true }
 memchr = { version = "2", default-features = false }
@@ -71,4 +74,7 @@ libc = "0.2"
 
 [patch.crates-io]
 io-free = { git = "https://github.com/pimalaya/io-free", branch = "master" }
-io-free-hosts = { git = "https://github.com/pimalaya/io-free-hosts", branch = "master" }
+io-fs = { git = "https://github.com/pimalaya/io-fs", branch = "master" }
+io-fs-std = { git = "https://github.com/pimalaya/io-fs-std", branch = "master" }
+io-time = { git = "https://github.com/pimalaya/io-time", branch = "master" }
+io-time-std = { git = "https://github.com/pimalaya/io-time-std", branch = "master" }

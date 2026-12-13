@@ -12,20 +12,19 @@ use std::collections::BTreeMap;
 
 use io_free::{
     buffer::ReadBufferNone,
-    fs::{
-        FsError, FsYield,
-        dir::{FsDirCreate, FsDirEntry, FsDirRead, FsDirRemove, FsDirRemoveParams, FsDirSync},
-        file::{
-            FsFileRead, FsFileReadRange, FsFileReadRangeParams, FsFileRemove, FsFileSync,
-            FsFileTruncate, FsFileTruncateParams, FsFileWrite, FsFileWriteMode, FsFileWriteParams,
-            FsFileWriteRange, FsFileWriteRangeParams,
-        },
-        path::{FsKind, FsMeta, FsPath, FsPathCanonicalize, FsPathMeta, FsPathPair, FsPathRename},
-    },
     io::Io,
     pump::{Pump, PumpState},
-    time::{TimeInterrupted, TimeNow, TimeSleep},
     vocab::Yields,
+};
+use io_fs::{
+    FsError, FsYield,
+    dir::{FsDirCreate, FsDirEntry, FsDirRead, FsDirRemove, FsDirRemoveParams, FsDirSync},
+    file::{
+        FsFileRead, FsFileReadRange, FsFileReadRangeParams, FsFileRemove, FsFileSync,
+        FsFileTruncate, FsFileTruncateParams, FsFileWrite, FsFileWriteMode, FsFileWriteParams,
+        FsFileWriteRange, FsFileWriteRangeParams,
+    },
+    path::{FsKind, FsMeta, FsPath, FsPathCanonicalize, FsPathMeta, FsPathPair, FsPathRename},
 };
 use io_mbox::{
     coroutine::{Mbox, MboxYield},
@@ -34,6 +33,7 @@ use io_mbox::{
         MboxLocksYield,
     },
 };
+use io_time::{TimeInterrupted, TimeNow, TimeSleep};
 
 /// The vocabulary token every scripted coroutine runs with.
 pub const IO: Io<Mbox> = Io::new();

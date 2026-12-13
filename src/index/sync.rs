@@ -12,7 +12,7 @@
 //!
 //! io_free::app! {
 //!     fs: io_mbox::lock::host;
-//!     time: io_free_hosts::time::std;
+//!     time: io_time_std;
 //! }
 //!
 //! let mut app = App::new(&());
@@ -31,7 +31,8 @@ use core::{error::Error, fmt};
 
 use alloc::vec::Vec;
 
-use io_free::{fs::FsIo, io::Io};
+use io_free::io::Io;
+use io_fs::FsIo;
 use log::{debug, trace};
 
 use crate::{

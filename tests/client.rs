@@ -22,14 +22,12 @@ use std::{
 use io_free::{
     app::Serve,
     buffer::ReadBufferNone,
-    fs::{Fs, FsError, FsYield, file::FsFileReadRange},
     io::Io,
     pump::{Pump, PumpState},
     run::Run,
-    time::{Time, TimeYield},
     vocab::Yields,
 };
-use io_free_hosts::time::std::TimeHostStd;
+use io_fs::{Fs, FsError, FsYield, file::FsFileReadRange};
 use io_mbox::{
     client::{MboxRun, MboxSession, error::MboxClientError},
     coroutine::{Mbox, MboxYield},
@@ -53,6 +51,8 @@ use io_mbox::{
     mbox::{delete::MboxDeleteError, list::MboxListError},
     path::MboxFsPath,
 };
+use io_time::{Time, TimeYield};
+use io_time_std::TimeHostStd;
 use tempfile::tempdir;
 
 use crate::on_disk::{OnDisk, now};
@@ -848,11 +848,10 @@ mod watched {
     use io_free::{
         app::{self, Serve},
         buffer::HostBuffers,
-        fs::{FsError, FsYield, file::FsFileWriteRange},
         pump::Answer,
-        slot,
         vocab::Yields,
     };
+    use io_fs::{FsError, FsSlot, FsYield, file::FsFileWriteRange};
     use io_mbox::{
         client::MboxClientIo,
         lock::{MboxFs, MboxFsYield, host::MboxLockHost},
@@ -898,14 +897,14 @@ mod watched {
 
     pub type Module<'a> = Watched;
 
-    pub type Slot = slot::Fs;
+    pub type Slot = FsSlot;
 }
 
 /// A catalogue over [`watched`].
 mod watching {
     io_free::app! {
         fs: crate::watched;
-        time: io_free_hosts::time::std;
+        time: io_time_std;
     }
 }
 

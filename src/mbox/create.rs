@@ -6,14 +6,11 @@ use core::{error::Error, fmt};
 
 use alloc::{string::ToString, vec::Vec};
 
-use io_free::{
-    fs::{
-        FsError,
-        dir::FsDirCreate,
-        file::{FsFileWrite, FsFileWriteMode, FsFileWriteParams},
-    },
-    io::Io,
-    vocab::Yields,
+use io_free::{io::Io, vocab::Yields};
+use io_fs::{
+    FsAsk, FsError,
+    dir::FsDirCreate,
+    file::{FsFileWrite, FsFileWriteMode, FsFileWriteParams},
 };
 use log::debug;
 

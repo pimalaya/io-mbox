@@ -8,11 +8,8 @@
 
 use core::{error::Error, fmt, mem};
 
-use io_free::{
-    fs::file::{FsFileReadRange, FsFileWriteRange},
-    io::Io,
-    vocab::Yields,
-};
+use io_free::{io::Io, vocab::Yields};
+use io_fs::file::{FsFileReadRange, FsFileWriteRange};
 
 use crate::{
     coroutine::{MboxFsError, MboxNoTick, MboxReadTick, file_read_tick, file_write, replaced},

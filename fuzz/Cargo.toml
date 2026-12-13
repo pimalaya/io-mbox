@@ -22,3 +22,5 @@ bench = false
 
 [patch.crates-io]
 io-free = { git = "https://github.com/pimalaya/io-free", branch = "master" }
+io-fs = { git = "https://github.com/pimalaya/io-fs", branch = "master" }
+io-time = { git = "https://github.com/pimalaya/io-time", branch = "master" }

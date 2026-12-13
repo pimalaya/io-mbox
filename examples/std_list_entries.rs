@@ -1,7 +1,7 @@
 //! # List entries
 //!
 //! Lists the messages of an mbox file, blocking, on a catalogue over
-//! io-mbox's lock host and io-free-hosts' std time module.
+//! io-mbox's lock host and io-time-std's time module.
 //!
 //! ```sh
 //! cargo run --example std_list_entries -- /var/mail/$USER
@@ -13,7 +13,7 @@ use io_mbox::client::{MboxRun, MboxSession};
 
 io_free::app! {
     fs: io_mbox::lock::host;
-    time: io_free_hosts::time::std;
+    time: io_time_std;
 }
 
 fn main() {

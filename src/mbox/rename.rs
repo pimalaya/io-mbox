@@ -8,7 +8,8 @@
 
 use core::{error::Error, fmt};
 
-use io_free::{fs::FsIo, io::Io};
+use io_free::io::Io;
+use io_fs::{FsAsk, FsIo};
 use log::debug;
 
 use crate::{

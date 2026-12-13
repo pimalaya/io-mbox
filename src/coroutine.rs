@@ -4,9 +4,10 @@
 //! coroutines run over, the capabilities they ask of any other, and the
 //! filesystem failure they report.
 //!
-//! The core itself (requests, vocabularies, driver, pump, layers) lives in
-//! [io-free](io_free). Every coroutine of this crate is an `async fn`
-//! bounded by [`FsIo`], io-free's filesystem group, or by [`MboxWriteIo`]
+//! The core itself (vocabularies, driver, pump, layers) lives in
+//! [io-free](io_free), the filesystem and time requests in [io-fs](io_fs)
+//! and [io-time](io_time). Every coroutine of this crate is an `async fn`
+//! bounded by [`FsIo`], io-fs's filesystem group, or by [`MboxWriteIo`]
 //! when it writes: the filesystem, the host's clock and sleeps, and the
 //! locks of [`crate::lock`]. It so runs over any vocabulary holding the
 //! requests it asks: an application's catalogue holding the lock host
@@ -27,17 +28,13 @@ use core::{error::Error, fmt, future::Future, time::Duration};
 
 use alloc::vec::Vec;
 
-use io_free::{
-    fs::{
-        FsError, FsIo,
-        file::{FsFileReadRange, FsFileRemove, FsFileSync, FsFileTruncate, FsFileWriteRange},
-        path::{FsMeta, FsPathMeta},
-    },
-    io::Io,
-    time::{TimeInterrupted, TimeIo, TimeNow, TimeSleep},
-    vocab,
-    vocab::Yields,
+use io_free::{io::Io, vocab, vocab::Yields};
+use io_fs::{
+    FsAsk, FsError, FsIo,
+    file::{FsFileReadRange, FsFileRemove, FsFileSync, FsFileTruncate, FsFileWriteRange},
+    path::{FsMeta, FsPathMeta},
 };
+use io_time::{TimeAsk, TimeInterrupted, TimeIo, TimeNow, TimeSleep};
 
 use crate::{
     lock::{
@@ -104,7 +101,7 @@ impl<V> MboxWriteIo for V where
 
 vocab! {
     Mbox, MboxYield, MboxOutput {
-        Fs(group io_free::fs_group),
+        Fs(group io_fs::fs_group),
         Locks(group crate::mbox_locks_group),
         Now(TimeNow),
         Sleep(TimeSleep),

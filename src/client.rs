@@ -18,7 +18,7 @@
 //!
 //! io_free::app! {
 //!     fs: io_mbox::lock::host;
-//!     time: io_free_hosts::time::std;
+//!     time: io_time_std;
 //! }
 //!
 //! let mut app = App::new(&());
@@ -40,7 +40,8 @@ use alloc::{
     vec::Vec,
 };
 
-use io_free::{fs::path::FsKind, io::Io, vocab::Yields};
+use io_free::{io::Io, vocab::Yields};
+use io_fs::{FsAsk, path::FsKind};
 
 use crate::{
     client::error::MboxClientError,
