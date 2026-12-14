@@ -45,12 +45,13 @@ mbox is a family of de-facto formats rather than a standard. This library follow
 An application declares its catalogue once with io-free's `app!`, io-mbox's lock host as its filesystem module and a time module, then calls the commands of `MboxRun` on it, lending the commands by name the `MboxSession` of its store:
 
 ```rust,ignore
+use io_free::app;
 use io_mbox::{
     client::{MboxRun, MboxSession},
     entry::append::MboxEntryAppendItem,
 };
 
-io_free::app! {
+app! {
     fs: io_mbox::lock::host;
     time: io_time_std;
 }

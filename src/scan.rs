@@ -725,9 +725,16 @@ fn base32(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use alloc::vec::Vec;
+    extern crate std;
 
-    use crate::scan::{DEPTH_CAP, MboxScanner, MboxScannerOptions, base32};
+    use alloc::vec::Vec;
+    use std::thread::Builder;
+
+    use crate::{
+        entry::{MboxEntry, MboxSpan},
+        flag::MboxFlag,
+        scan::{DEPTH_CAP, MboxScanner, MboxScannerOptions, base32},
+    };
 
     /// Builds `count` messages, each one the body of the one before and
     /// declaring it whole.
@@ -792,5 +799,478 @@ mod tests {
         assert_eq!(base32(b"f"), "my");
         assert_eq!(base32(b"fooba"), "mzxw6ytb");
         assert_eq!(base32(b"foobar"), "mzxw6ytboi");
+    }
+    fn scan(bytes: &[u8], chunk: usize, opts: MboxScannerOptions) -> Vec<MboxEntry> {
+        let mut scanner = MboxScanner::new(0, opts);
+        let mut entries = Vec::new();
+        for piece in bytes.chunks(chunk.max(1)) {
+            entries.extend(scanner.feed(piece));
+        }
+        entries.extend(scanner.finish());
+        entries
+    }
+
+    fn scan_all_chunk_sizes(bytes: &[u8], opts: MboxScannerOptions) -> Vec<MboxEntry> {
+        let reference = scan(bytes, bytes.len().max(1), opts.clone());
+        for chunk in [1, 2, 3, 7, 64, 4095, 4096, 4097] {
+            assert_eq!(scan(bytes, chunk, opts.clone()), reference, "chunk {chunk}");
+        }
+        reference
+    }
+
+    fn message<'a>(bytes: &'a [u8], entry: &MboxEntry) -> &'a [u8] {
+        &bytes[entry.message_offset as usize..entry.end() as usize]
+    }
+
+    const MBOX: &[u8] = b"\
+From a@b Mon Jan  1 00:00:00 2024
+Subject: one
+Status: RO
+
+body one
+From the man page
+>From quoted
+
+From c@d Tue Jan  2 00:00:00 2024
+Subject: two
+X-Status: F
+
+body two
+
+";
+
+    #[test]
+    fn splits_on_from_lines_after_blank_lines() {
+        let entries = scan_all_chunk_sizes(MBOX, Default::default());
+        assert_eq!(entries.len(), 2);
+
+        assert_eq!(entries[0].offset, 0);
+        assert_eq!(entries[0].sender, "a@b");
+        assert_eq!(
+            message(MBOX, &entries[0]),
+            b"Subject: one\nStatus: RO\n\nbody one\nFrom the man page\n>From quoted\n".as_slice()
+        );
+        assert_eq!(entries[0].header_len, 24);
+        assert!(entries[0].flags.contains(&MboxFlag::Seen));
+        assert_eq!(
+            entries[0].flag_spans,
+            [MboxSpan {
+                offset: 13,
+                len: 11
+            }]
+        );
+
+        assert_eq!(
+            message(MBOX, &entries[1]),
+            b"Subject: two\nX-Status: F\n\nbody two\n".as_slice()
+        );
+        assert_eq!(entries[1].timestamp, 1_704_153_600);
+        assert!(entries[1].flags.contains(&MboxFlag::Flagged));
+    }
+
+    #[test]
+    fn ids_ignore_volatile_fields() {
+        let a = b"From a@b Mon Jan  1 00:00:00 2024\nSubject: x\n\nbody\n";
+        let b = b"From z@z Tue Jan  2 00:00:00 2024\nStatus: RO\nSubject: x\nX-UID: 4\nX-Keywords: a,\n b\n\nbody\n";
+        let c = b"From a@b Mon Jan  1 00:00:00 2024\nSubject: y\n\nbody\n";
+        let a = scan(a, 4096, Default::default());
+        let b = scan(b, 4096, Default::default());
+        let c = scan(c, 4096, Default::default());
+        assert_eq!(a[0].id, b[0].id);
+        assert_ne!(a[0].id, c[0].id);
+        assert_eq!(a[0].id.len(), 16);
+        assert_eq!(b[0].flag_spans.len(), 2);
+    }
+
+    #[test]
+    fn duplicates_are_numbered() {
+        let one = b"From a@b Mon Jan  1 00:00:00 2024\nSubject: x\n\nbody\n\n";
+        let mut bytes = Vec::new();
+        for _ in 0..3 {
+            bytes.extend_from_slice(one);
+        }
+        let entries = scan_all_chunk_sizes(&bytes, Default::default());
+        let hash = entries[0].id.clone();
+        assert_eq!(entries[1].id, alloc::format!("{hash}-2"));
+        assert_eq!(entries[2].id, alloc::format!("{hash}-3"));
+
+        let mut scanner = MboxScanner::new(0, Default::default());
+        scanner.seed([hash.as_str(), entries[1].id.as_str()]);
+        let mut resumed = scanner.feed(one);
+        resumed.extend(scanner.finish());
+        assert_eq!(resumed[0].id, entries[2].id);
+    }
+
+    #[test]
+    fn from_lines_need_a_blank_line_before() {
+        let bytes =
+            b"From a@b Mon Jan  1 00:00:00 2024\n\nline\nFrom c@d Mon Jan  1 00:00:00 2024\n";
+        let entries = scan_all_chunk_sizes(bytes, Default::default());
+        assert_eq!(entries.len(), 1);
+    }
+
+    #[test]
+    fn preamble_and_crlf() {
+        let bytes = b"garbage\r\nFrom a@b Mon Jan  1 00:00:00 2024\r\nSubject: x\r\n\r\nbody\r\n\r\nFrom c@d Mon Jan  1 00:00:00 2024\r\n\r\n";
+        let entries = scan_all_chunk_sizes(bytes, Default::default());
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].offset, 9);
+        assert!(entries[0].crlf);
+        assert_eq!(
+            message(bytes, &entries[0]),
+            b"Subject: x\r\n\r\nbody\r\n".as_slice()
+        );
+        assert_eq!(entries[0].header_len, 12);
+        assert_eq!(entries[1].len, 0);
+        assert_eq!(entries[1].header_len, 0);
+    }
+
+    #[test]
+    fn missing_final_newline_and_empty_input() {
+        let bytes = b"From a@b Mon Jan  1 00:00:00 2024\nSubject: x\n\nbody";
+        let entries = scan_all_chunk_sizes(bytes, Default::default());
+        assert_eq!(
+            message(bytes, &entries[0]),
+            b"Subject: x\n\nbody".as_slice()
+        );
+        assert!(scan(b"", 1, Default::default()).is_empty());
+        assert!(scan(b"not an mbox\n\n", 1, Default::default()).is_empty());
+
+        let bytes = b"From a@b Mon Jan  1 00:00:00 2024\nSubject: x";
+        let entries = scan_all_chunk_sizes(bytes, Default::default());
+        assert_eq!(entries[0].header_len, entries[0].len);
+    }
+
+    #[test]
+    fn content_length_protects_the_body() {
+        let bytes = b"From a@b Mon Jan  1 00:00:00 2024\nContent-Length: 39\n\nx\n\nFrom c@d Mon Jan  1 00:00:00 2024\nz\n\nFrom e@f Mon Jan  1 00:00:00 2024\n\n";
+        let opts = MboxScannerOptions {
+            content_length: true,
+            ..Default::default()
+        };
+        assert_eq!(scan_all_chunk_sizes(bytes, opts).len(), 2);
+        assert_eq!(scan_all_chunk_sizes(bytes, Default::default()).len(), 3);
+
+        let bytes = b"From a@b Mon Jan  1 00:00:00 2024\nContent-Length: 34\n\nFrom c@d Mon Jan  1 00:00:00 2024\n\nFrom e@f Mon Jan  1 00:00:00 2024\nContent-Length: 0\n\nFrom g@h Mon Jan  1 00:00:00 2024\n";
+        let opts = MboxScannerOptions {
+            content_length: true,
+            ..Default::default()
+        };
+        assert_eq!(scan_all_chunk_sizes(bytes, opts).len(), 3);
+    }
+
+    #[test]
+    fn a_content_length_off_the_message_boundary_is_ignored() {
+        let opts = MboxScannerOptions {
+            content_length: true,
+            ..Default::default()
+        };
+        let one = b"From a@b Mon Jan  1 00:00:00 2024\nSubject: 1\nContent-Length: 2\n\nx\n\n";
+        let three = b"From c@d Mon Jan  1 00:00:00 2024\nSubject: 3\n\nz\n\n";
+        let four = b"From e@f Mon Jan  1 00:00:00 2024\nSubject: 4\n\nw\n\n";
+
+        for length in ["9999", "40", "9"] {
+            let mut bytes = one.to_vec();
+            bytes.extend_from_slice(b"From g@h Mon Jan  1 00:00:00 2024\nSubject: 2\n");
+            bytes.extend_from_slice(alloc::format!("Content-Length: {length}\n").as_bytes());
+            bytes.extend_from_slice(b"\nbody two\n\n");
+            bytes.extend_from_slice(three);
+            bytes.extend_from_slice(four);
+
+            let entries = scan_all_chunk_sizes(&bytes, opts.clone());
+            let senders: Vec<&str> = entries.iter().map(|e| e.sender.as_str()).collect();
+            assert_eq!(senders, ["a@b", "g@h", "c@d", "e@f"], "length {length}");
+            assert_eq!(
+                message(&bytes, &entries[1]),
+                alloc::format!("Subject: 2\nContent-Length: {length}\n\nbody two\n").as_bytes()
+            );
+            assert_eq!(entries, scan(&bytes, bytes.len(), Default::default()));
+            check_invariants(&bytes, opts.clone());
+        }
+    }
+
+    #[test]
+    fn a_content_length_on_the_message_boundary_protects() {
+        let opts = MboxScannerOptions {
+            content_length: true,
+            ..Default::default()
+        };
+        let body = b"x\n\nFrom c@d Mon Jan  1 00:00:00 2024\nz\n";
+        let mut bytes = b"From a@b Mon Jan  1 00:00:00 2024\n".to_vec();
+        bytes.extend_from_slice(alloc::format!("Content-Length: {}\n\n", body.len()).as_bytes());
+        bytes.extend_from_slice(body);
+        let alone = bytes.clone();
+        bytes.extend_from_slice(b"\nFrom e@f Mon Jan  1 00:00:00 2024\n\n");
+
+        assert_eq!(scan_all_chunk_sizes(&bytes, opts.clone()).len(), 2);
+        assert_eq!(scan_all_chunk_sizes(&alone, opts.clone()).len(), 1);
+        check_invariants(&bytes, opts);
+    }
+
+    #[test]
+    fn nested_content_lengths_fit_a_small_stack() {
+        let run = || {
+            let opts = MboxScannerOptions {
+                content_length: true,
+                ..Default::default()
+            };
+            scan(&nested(4000), usize::MAX, opts).len()
+        };
+
+        let thread = Builder::new().stack_size(256 * 1024);
+        assert_eq!(thread.spawn(run).unwrap().join().unwrap(), 1);
+    }
+
+    #[test]
+    fn nested_content_lengths_wrong_at_the_same_line_are_all_ignored() {
+        let opts = MboxScannerOptions {
+            content_length: true,
+            ..Default::default()
+        };
+        let bytes = b"\
+From a@b Mon Jan  1 00:00:00 2024
+Content-Length: 90
+
+From c@d Mon Jan  1 00:00:00 2024
+Content-Length: 36
+
+
+From e@f Mon Jan  1 00:00:00 2024
+
+From g@h Mon Jan  1 00:00:00 2024
+Content-Length: 34
+
+x
+
+From i@j Mon Jan  1 00:00:00 2024
+y
+";
+
+        let entries = scan_all_chunk_sizes(bytes, opts.clone());
+        let senders: Vec<&str> = entries.iter().map(|e| e.sender.as_str()).collect();
+        assert_eq!(senders, ["a@b", "c@d", "e@f", "g@h", "i@j"]);
+        assert_eq!(entries, scan(bytes, bytes.len(), Default::default()));
+        check_invariants(bytes, opts);
+    }
+
+    #[test]
+    fn a_content_length_inside_four_unchecked_ranges_is_ignored() {
+        let opts = MboxScannerOptions {
+            content_length: true,
+            ..Default::default()
+        };
+        let outer = "From o@o Mon Jan  1 00:00:00 2024\nContent-Length: 9999\n\n";
+        let body = "x\n\nFrom q@q Mon Jan  1 00:00:00 2024\ny\n";
+        let inner = format!(
+            "From i@i Mon Jan  1 00:00:00 2024\nContent-Length: {}\n\n{body}",
+            body.len()
+        );
+
+        for ranges in 0..=DEPTH_CAP as usize {
+            let bytes = [outer.repeat(ranges), inner.clone()].concat();
+            let entries = scan_all_chunk_sizes(bytes.as_bytes(), opts.clone());
+            let senders: Vec<&str> = entries.iter().map(|e| e.sender.as_str()).collect();
+
+            let mut expected = vec!["o@o"; ranges];
+            expected.push("i@i");
+            if ranges == DEPTH_CAP as usize {
+                expected.push("q@q");
+            }
+            assert_eq!(senders, expected);
+            check_invariants(bytes.as_bytes(), opts.clone());
+        }
+    }
+
+    #[test]
+    fn a_content_length_proved_wrong_frees_its_nesting_level() {
+        let opts = MboxScannerOptions {
+            content_length: true,
+            ..Default::default()
+        };
+        let wrong = "From w@w Mon Jan  1 00:00:00 2024\nContent-Length: 40\n\nx\n\n";
+        let body = "x\n\nFrom q@q Mon Jan  1 00:00:00 2024\ny\n";
+        let right = format!(
+            "From r@r Mon Jan  1 00:00:00 2024\nContent-Length: {}\n\n{body}\n",
+            body.len()
+        );
+        let last = "From z@z Mon Jan  1 00:00:00 2024\n";
+        let bytes = [&wrong.repeat(6), right.as_str(), last].concat();
+
+        let entries = scan_all_chunk_sizes(bytes.as_bytes(), opts.clone());
+        let senders: Vec<&str> = entries.iter().map(|e| e.sender.as_str()).collect();
+        assert_eq!(
+            senders,
+            ["w@w", "w@w", "w@w", "w@w", "w@w", "w@w", "r@r", "z@z"]
+        );
+        check_invariants(bytes.as_bytes(), opts);
+    }
+
+    #[test]
+    fn duplicates_are_numbered_through_an_ignored_content_length() {
+        let opts = MboxScannerOptions {
+            content_length: true,
+            ..Default::default()
+        };
+        let one = "From a@b Mon Jan  1 00:00:00 2024\nSubject: x\n\nbody\n\n";
+        let wrong =
+            "From a@b Mon Jan  1 00:00:00 2024\nSubject: x\nContent-Length: 9999\n\nbody\n\n";
+        let bytes = [one, wrong, one, one].concat();
+
+        let entries = scan_all_chunk_sizes(bytes.as_bytes(), opts);
+        let hash = entries[0].id.clone();
+        let ids: Vec<&str> = entries.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            [
+                hash.clone(),
+                format!("{hash}-2"),
+                format!("{hash}-3"),
+                format!("{hash}-4")
+            ]
+        );
+    }
+
+    #[test]
+    fn a_content_length_past_the_last_offset_is_ignored() {
+        let opts = MboxScannerOptions {
+            content_length: true,
+            ..Default::default()
+        };
+
+        for body in ["x\n\n", ""] {
+            let mut bytes = b"From a@b Mon Jan  1 00:00:00 2024\n".to_vec();
+            bytes.extend_from_slice(b"Content-Length: 18446744073709551615\n\n");
+            bytes.extend_from_slice(body.as_bytes());
+            bytes.extend_from_slice(b"From c@d Mon Jan  1 00:00:00 2024\n\ny\n");
+
+            let entries = scan_all_chunk_sizes(&bytes, opts.clone());
+            assert_eq!(entries.len(), 2, "body {body:?}");
+            assert_eq!(entries, scan(&bytes, bytes.len(), Default::default()));
+            check_invariants(&bytes, opts.clone());
+        }
+    }
+
+    #[test]
+    fn long_lines_stream() {
+        let mut bytes = b"From a@b Mon Jan  1 00:00:00 2024\nX-Long: ".to_vec();
+        bytes.extend(core::iter::repeat_n(b'x', 10_000));
+        bytes.extend_from_slice(b"\nStatus: R\n\n");
+        bytes.extend(core::iter::repeat_n(b'y', 10_000));
+        bytes.extend_from_slice(b"\n\nFrom c@d Mon Jan  1 00:00:00 2024\n\n");
+        let mut preamble = core::iter::repeat_n(b'z', 5000).collect::<Vec<u8>>();
+        preamble.push(b'\n');
+        preamble.extend_from_slice(&bytes);
+
+        let opts = MboxScannerOptions {
+            header: true,
+            ..Default::default()
+        };
+        let entries = scan_all_chunk_sizes(&preamble, opts);
+        assert_eq!(entries.len(), 2);
+        assert!(entries[0].flags.contains(&MboxFlag::Seen));
+        assert_eq!(entries[0].header.len() as u64, entries[0].header_len);
+        assert_eq!(entries[0].len, 10_009 + 10 + 1 + 10_001);
+    }
+
+    #[test]
+    fn pseudo_message_is_marked() {
+        let bytes = b"From MAILER_DAEMON Mon Jan  1 00:00:00 2024\nSubject: DON'T DELETE THIS MESSAGE -- FOLDER INTERNAL DATA\nX-IMAP: 1 2\n\nx\n\nFrom a@b Mon Jan  1 00:00:00 2024\nX-IMAPbase: 1 2\n\n";
+        let entries = scan(bytes, 4096, Default::default());
+        assert!(entries[0].pseudo);
+        assert!(!entries[1].pseudo);
+    }
+
+    /// Checks what must hold whatever the input: chunking does not matter,
+    /// entries lie in order inside the input, and each one scans back to
+    /// itself when its own range is scanned alone, which is what a read
+    /// relies on.
+    fn check_invariants(bytes: &[u8], opts: MboxScannerOptions) {
+        let entries = scan(bytes, bytes.len().max(1), opts.clone());
+        for chunk in [1, 3, 64] {
+            assert_eq!(scan(bytes, chunk, opts.clone()), entries, "chunk {chunk}");
+        }
+
+        let mut previous_end = 0;
+        for entry in &entries {
+            assert!(entry.offset >= previous_end);
+            assert!(entry.offset < entry.message_offset);
+            assert!(entry.end() <= bytes.len() as u64);
+            assert!(entry.header_len <= entry.len);
+            for span in &entry.flag_spans {
+                assert!(span.offset + span.len <= entry.header_len);
+            }
+            previous_end = entry.end();
+
+            let range = &bytes[entry.offset as usize..entry.end() as usize];
+            let mut scanner = MboxScanner::new(entry.offset, opts.clone());
+            let mut alone = scanner.feed(range);
+            if range.ends_with(b"\n") {
+                alone.extend(scanner.feed(b"\n"));
+            }
+            alone.extend(scanner.finish());
+            assert_eq!(alone.len(), 1);
+            assert_eq!(alone[0].id, entry.id.split('-').next().unwrap());
+            assert_eq!(alone[0].len, entry.len);
+        }
+    }
+
+    #[test]
+    fn random_inputs_hold_invariants() {
+        const TOKENS: [&[u8]; 16] = [
+            b"From ",
+            b"a@b",
+            b" Mon Jan  1 00:00:00 2024",
+            b"\n",
+            b"\n",
+            b"\r\n",
+            b">",
+            b"Status: RO",
+            b"X-Status: F",
+            b"Content-Length: 3",
+            b"X-Keywords: a",
+            b"Subject: s",
+            b" ",
+            b"x",
+            b"\n\nFrom a@b Mon Jan  1 00:00:00 2024\n",
+            b"X-IMAP: 1",
+        ];
+        const NESTED: [&[u8]; 12] = [
+            b"From a@b Mon Jan  1 00:00:00 2024\n",
+            b"\nFrom c@d Mon Jan  1 00:00:00 2024\n",
+            b"\n",
+            b"\n",
+            b"x\n",
+            b"Subject: s\n",
+            b"Content-Length: 3\n",
+            b"Content-Length: 36\n",
+            b"Content-Length: 37\n",
+            b"Content-Length: 90\n",
+            b"Content-Length: 9999\n\n",
+            b"Content-Length: 18446744073709551615\n",
+        ];
+
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+
+        for tokens in [TOKENS.as_slice(), NESTED.as_slice()] {
+            for _ in 0..3000 {
+                let len = next() % 60;
+                let mut bytes = Vec::new();
+                for _ in 0..len {
+                    bytes.extend_from_slice(tokens[(next() % tokens.len() as u64) as usize]);
+                }
+                let content_length = next() % 2 == 0;
+                let opts = MboxScannerOptions {
+                    content_length,
+                    header: true,
+                };
+                check_invariants(&bytes, opts);
+            }
+        }
     }
 }

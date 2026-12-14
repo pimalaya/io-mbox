@@ -9,9 +9,10 @@
 
 use std::{env, path::Path};
 
+use io_free::app;
 use io_mbox::client::{MboxRun, MboxSession};
 
-io_free::app! {
+app! {
     fs: io_mbox::lock::host;
     time: io_time_std;
 }

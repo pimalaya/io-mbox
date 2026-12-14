@@ -1,7 +1,7 @@
 //! # Locks
 //!
-//! Taking and releasing the dotlock and the fcntl lock on the scripted
-//! host, and the std lock host on real files.
+//! Taking and releasing the dotlock and the fcntl lock driven by hand,
+//! and the std lock host on real files.
 
 extern crate alloc;
 
@@ -305,12 +305,12 @@ mod host {
         time::{Duration, UNIX_EPOCH},
     };
 
-    use io_free::run::Run;
+    use io_free::{app, run::Run};
     use io_fs::FsAsk;
     use io_mbox::lock::host::MboxLockHost;
     use tempfile::tempdir;
 
-    io_free::app! {
+    app! {
         fs: io_mbox::lock::host;
     }
 

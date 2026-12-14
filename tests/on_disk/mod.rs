@@ -11,9 +11,10 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+use io_free::app;
 use io_mbox::{client::MboxSession, path::MboxFsPath};
 
-io_free::app! {
+app! {
     fs: io_mbox::lock::host;
     time: io_time_std;
 }

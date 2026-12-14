@@ -7,10 +7,10 @@
 //! ```rust,no_run
 //! # #[cfg(all(feature = "client", feature = "std"))]
 //! # {
-//! use io_free::run::Run;
+//! use io_free::{app, run::Run};
 //! use io_mbox::{client::MboxSession, index::sync::*};
 //!
-//! io_free::app! {
+//! app! {
 //!     fs: io_mbox::lock::host;
 //!     time: io_time_std;
 //! }

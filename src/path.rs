@@ -8,13 +8,18 @@
 use core::fmt;
 
 use alloc::string::String;
+#[cfg(feature = "std")]
+use std::path::{Path, PathBuf};
+
+#[cfg(feature = "serde")]
+use serde::{Deserialize, Serialize};
 
 /// Forward-slash separated literal filesystem path.
 ///
 /// Always uses `/` regardless of host OS: `std::fs` accepts `/`-paths on
 /// both Unix and Windows, so no conversion is needed in the client layer.
 #[derive(Clone, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct MboxFsPath(String);
 
 impl MboxFsPath {
@@ -110,15 +115,15 @@ impl AsRef<str> for MboxFsPath {
 }
 
 #[cfg(feature = "std")]
-impl From<std::path::PathBuf> for MboxFsPath {
-    fn from(path: std::path::PathBuf) -> Self {
+impl From<PathBuf> for MboxFsPath {
+    fn from(path: PathBuf) -> Self {
         Self::from(path.as_path())
     }
 }
 
 #[cfg(feature = "std")]
-impl From<&std::path::Path> for MboxFsPath {
-    fn from(path: &std::path::Path) -> Self {
+impl From<&Path> for MboxFsPath {
+    fn from(path: &Path) -> Self {
         let s = path.to_string_lossy().into_owned();
         #[cfg(windows)]
         let s = s.replace('\\', "/");
@@ -127,16 +132,16 @@ impl From<&std::path::Path> for MboxFsPath {
 }
 
 #[cfg(feature = "std")]
-impl AsRef<std::path::Path> for MboxFsPath {
-    fn as_ref(&self) -> &std::path::Path {
-        std::path::Path::new(&self.0)
+impl AsRef<Path> for MboxFsPath {
+    fn as_ref(&self) -> &Path {
+        Path::new(&self.0)
     }
 }
 
 /// Logical mailbox name, always `/`-separated whatever the on-disk
 /// layout.
 #[derive(Clone, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct MboxPath(String);
 
 impl MboxPath {
@@ -186,5 +191,70 @@ impl From<&str> for MboxPath {
 impl AsRef<str> for MboxPath {
     fn as_ref(&self) -> &str {
         &self.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::vec::Vec;
+
+    use crate::path::{MboxFsPath, MboxPath};
+
+    #[test]
+    fn join_inserts_one_separator() {
+        assert_eq!(MboxFsPath::new("a").join("b").as_str(), "a/b");
+        assert_eq!(MboxFsPath::new("a/").join("b").as_str(), "a/b");
+        assert_eq!(MboxFsPath::default().join("b").as_str(), "b");
+    }
+
+    #[test]
+    fn file_name_and_parent() {
+        let path = MboxFsPath::new("/var/mail/root");
+        assert_eq!(path.file_name(), Some("root"));
+        assert_eq!(path.parent(), Some(MboxFsPath::new("/var/mail")));
+        assert_eq!(
+            MboxFsPath::new("/root").parent(),
+            Some(MboxFsPath::new("/"))
+        );
+        assert_eq!(MboxFsPath::new("root").parent(), None);
+        assert_eq!(MboxFsPath::new("a/").file_name(), None);
+        assert_eq!(MboxFsPath::new("a").file_name(), Some("a"));
+    }
+
+    #[test]
+    fn with_suffix_appends_to_the_final_component() {
+        let path = MboxFsPath::new("/var/mail/root").with_suffix(".lock");
+        assert_eq!(path.as_str(), "/var/mail/root.lock");
+    }
+
+    #[test]
+    fn strip_prefix_drops_the_separator() {
+        let root = MboxFsPath::new("/mail");
+        assert_eq!(
+            MboxFsPath::new("/mail/a/b").strip_prefix(&root),
+            Some("a/b")
+        );
+        assert_eq!(MboxFsPath::new("/mail").strip_prefix(&root), Some(""));
+        assert_eq!(MboxFsPath::new("/mailx").strip_prefix(&root), None);
+        let root = MboxFsPath::new("/mail/");
+        assert_eq!(MboxFsPath::new("/mail/a").strip_prefix(&root), Some("a"));
+    }
+
+    #[test]
+    fn mbox_path_components_skip_empties() {
+        let path = MboxPath::from("/lists//rust/");
+        let parts: Vec<&str> = path.components().collect();
+        assert_eq!(parts, ["lists", "rust"]);
+        assert!(MboxPath::from("//").is_empty());
+    }
+
+    #[test]
+    fn only_a_name_below_the_root_names_an_mbox() {
+        for name in ["a", "/lists//rust/", "...", "a..b", ".hidden"] {
+            assert!(MboxPath::from(name).names_mbox(), "{name}");
+        }
+        for name in ["", "/", ".", "..", "a/./b", "a/../b", "../a", "a\0b"] {
+            assert!(!MboxPath::from(name).names_mbox(), "{name:?}");
+        }
     }
 }

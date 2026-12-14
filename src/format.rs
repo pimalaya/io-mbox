@@ -16,6 +16,9 @@ use core::{error::Error, fmt, str::FromStr};
 
 use alloc::{string::String, vec::Vec};
 
+#[cfg(feature = "serde")]
+use serde::{Deserialize, Serialize};
+
 /// Error returned when parsing an unknown [`MboxFormat`] name.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MboxFormatParseError(pub String);
@@ -34,7 +37,7 @@ impl Error for MboxFormatParseError {}
 
 /// One of the four mbox variants.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[cfg_attr(feature = "serde", serde(rename_all = "lowercase"))]
 pub enum MboxFormat {
     /// Original format: `From ` lines quoted with one `>`, lossy.
@@ -126,4 +129,68 @@ impl FromStr for MboxFormat {
 fn strip_quotes(line: &[u8]) -> &[u8] {
     let quotes = line.iter().take_while(|b| **b == b'>').count();
     &line[quotes..]
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::string::ToString;
+
+    use crate::format::MboxFormat;
+
+    const BODY: &[u8] = b"From a\n>From b\n>>From c\nFromage\n From d\n";
+
+    #[test]
+    fn mboxrd_round_trips() {
+        let escaped = MboxFormat::MboxRd.escape(BODY);
+        assert_eq!(
+            escaped,
+            b">From a\n>>From b\n>>>From c\nFromage\n From d\n".as_slice()
+        );
+        assert_eq!(MboxFormat::MboxRd.unescape(&escaped), BODY);
+    }
+
+    #[test]
+    fn mboxo_quotes_bare_from_lines_only() {
+        let escaped = MboxFormat::MboxO.escape(BODY);
+        assert_eq!(
+            escaped,
+            b">From a\n>From b\n>>From c\nFromage\n From d\n".as_slice()
+        );
+        let unescaped = MboxFormat::MboxO.unescape(&escaped);
+        assert_eq!(
+            unescaped,
+            b"From a\nFrom b\n>>From c\nFromage\n From d\n".as_slice()
+        );
+    }
+
+    #[test]
+    fn mboxcl2_is_verbatim() {
+        assert_eq!(MboxFormat::MboxCl2.escape(BODY), BODY);
+        assert_eq!(MboxFormat::MboxCl2.unescape(BODY), BODY);
+        assert!(MboxFormat::MboxCl2.has_content_length());
+        assert!(MboxFormat::MboxCl.has_content_length());
+        assert!(!MboxFormat::MboxRd.has_content_length());
+    }
+
+    #[test]
+    fn crlf_and_missing_final_newline() {
+        let body = b"From a\r\nx\r\nFrom b";
+        let escaped = MboxFormat::MboxRd.escape(body);
+        assert_eq!(escaped, b">From a\r\nx\r\n>From b".as_slice());
+        assert_eq!(MboxFormat::MboxRd.unescape(&escaped), body);
+    }
+
+    #[test]
+    fn names_round_trip() {
+        for format in [
+            MboxFormat::MboxO,
+            MboxFormat::MboxRd,
+            MboxFormat::MboxCl,
+            MboxFormat::MboxCl2,
+        ] {
+            assert_eq!(format.to_string().parse::<MboxFormat>(), Ok(format));
+        }
+        assert_eq!("MBOXRD".parse::<MboxFormat>(), Ok(MboxFormat::MboxRd));
+        assert!("maildir".parse::<MboxFormat>().is_err());
+    }
 }

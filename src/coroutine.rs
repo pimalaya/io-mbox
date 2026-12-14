@@ -35,6 +35,8 @@ use io_fs::{
     path::{FsMeta, FsPathMeta},
 };
 use io_time::{TimeAsk, TimeInterrupted, TimeIo, TimeNow, TimeSleep};
+#[cfg(feature = "serde")]
+use serde::{Deserialize, Serialize};
 
 use crate::{
     lock::{
@@ -113,7 +115,7 @@ vocab! {
 /// Stored in [`crate::index::MboxIndex`] to tell an unchanged file from a
 /// rewritten one.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct MboxFileMeta {
     /// Size in bytes.
     pub size: u64,

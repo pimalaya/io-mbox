@@ -13,7 +13,9 @@
 //! place of io-fs-std's own filesystem module:
 //!
 //! ```rust,ignore
-//! io_free::app! {
+//! use io_free::app;
+//!
+//! app! {
 //!     fs: io_mbox::lock::host;
 //!     time: io_time_std;
 //! }
@@ -158,7 +160,7 @@ impl MboxLockHost {
     /// never share a lock. Outside Unix, where the lock is a no-op, only
     /// `path` itself is told apart.
     pub fn fcntl_lock(&mut self, path: &str) -> Result<bool, FsError> {
-        if self.locked.iter().any(|locked| locked.path == path) {
+        if held(&self.locked, path, None) {
             trace!("fcntl lock {path}: locked by this host already");
             return Ok(false);
         }
@@ -166,7 +168,7 @@ impl MboxLockHost {
         let file = self.fs.hold(path)?;
         let id = file_id(file);
 
-        if id.is_some() && self.locked.iter().any(|locked| locked.id == id) {
+        if held(&self.locked, path, id) {
             trace!("fcntl lock {path}: locked by this host already");
             return Ok(false);
         }
@@ -335,10 +337,25 @@ impl MboxDotlock {
     /// not having broken and replaced it.
     fn is_at(&self, path: &str) -> bool {
         let inode = fs::metadata(path).map(|meta| inode(&meta));
-        let same_file = inode.is_ok_and(|inode| self.inode.is_none_or(|own| own == inode));
         let content = fs::read_to_string(path);
-        same_file && content.is_ok_and(|content| content == self.content)
+        self.owns(inode.ok(), content.ok().as_deref())
     }
+
+    /// Whether a file of `inode` holding `content`, each `None` when it
+    /// could not be read, is this dotlock: its inode when known, and what
+    /// it holds.
+    fn owns(&self, inode: Option<u64>, content: Option<&str>) -> bool {
+        let same_file = inode.is_some_and(|inode| self.inode.is_none_or(|own| own == inode));
+        same_file && content.is_some_and(|content| content == self.content)
+    }
+}
+
+/// Whether this host locked the mbox at `path` already, or the file `id`
+/// names when given: a second lock of it is answered busy.
+fn held(locked: &[MboxLocked], path: &str, id: Option<(u64, u64)>) -> bool {
+    locked
+        .iter()
+        .any(|locked| locked.path == path || (id.is_some() && locked.id == id))
 }
 
 /// The group's error for `err`, its kind told apart where the group names
@@ -406,4 +423,49 @@ fn fcntl_lock(file: &File) -> io::Result<bool> {
 #[cfg(not(unix))]
 fn fcntl_lock(_file: &File) -> io::Result<bool> {
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::{string::ToString, vec};
+
+    use crate::lock::host::{MboxDotlock, MboxLocked, held};
+
+    #[test]
+    fn a_dotlock_replaced_by_another_writer_is_left_alone() {
+        let own = MboxDotlock {
+            inode: Some(7),
+            content: "42".to_string(),
+        };
+        assert!(own.owns(Some(7), Some("42")));
+        assert!(!own.owns(Some(8), Some("42")), "another file");
+        assert!(!own.owns(Some(7), Some("1")), "another writer's pid");
+        assert!(!own.owns(None, Some("42")), "gone");
+        assert!(!own.owns(Some(7), None), "unreadable");
+
+        let earlier = MboxDotlock {
+            inode: None,
+            content: "42".to_string(),
+        };
+        assert!(earlier.owns(Some(9), Some("42")), "known by its pid alone");
+        assert!(!earlier.owns(Some(9), Some("1")));
+    }
+
+    #[test]
+    fn one_host_refuses_a_second_lock_of_a_file_it_locked() {
+        let locked = vec![MboxLocked {
+            path: "/m/box".to_string(),
+            id: Some((1, 2)),
+        }];
+        assert!(held(&locked, "/m/box", None));
+        assert!(held(&locked, "/m/./box", Some((1, 2))), "another spelling");
+        assert!(!held(&locked, "/m/./box", None));
+        assert!(!held(&locked, "/m/other", Some((1, 3))));
+
+        let unknown = vec![MboxLocked {
+            path: "/m/box".to_string(),
+            id: None,
+        }];
+        assert!(!held(&unknown, "/m/./box", None), "no id, the path alone");
+    }
 }

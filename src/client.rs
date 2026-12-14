@@ -14,9 +14,10 @@
 //! has no request for it.
 //!
 //! ```rust,ignore
+//! use io_free::app;
 //! use io_mbox::client::{MboxRun, MboxSession};
 //!
-//! io_free::app! {
+//! app! {
 //!     fs: io_mbox::lock::host;
 //!     time: io_time_std;
 //! }
@@ -40,7 +41,7 @@ use alloc::{
     vec::Vec,
 };
 
-use io_free::{io::Io, vocab::Yields};
+use io_free::{io::Io, run_traits, vocab::Yields};
 use io_fs::{FsAsk, path::FsKind};
 
 use crate::{
@@ -147,7 +148,7 @@ impl MboxSession {
     }
 }
 
-io_free::run_traits! {
+run_traits! {
     /// The mbox operations, run blocking on a catalogue.
     ///
     /// The commands by path run one coroutine each; those by name resolve
@@ -483,4 +484,84 @@ where
     }
 
     Ok(output?)
+}
+
+#[cfg(test)]
+mod tests {
+    use core::pin::pin;
+
+    use io_free::{
+        buffer::ReadBufferNone,
+        io::Io,
+        pump::{Pump, PumpState},
+        vocab::Yields,
+    };
+
+    use crate::{
+        client::{MboxSession, abort_failed, error::MboxClientError},
+        entry::append::MboxEntryAppendError,
+        lock::{MboxLocks, MboxLocksAbort, MboxLocksYield},
+        path::MboxFsPath,
+    };
+
+    /// Runs [`abort_failed`] over `output`, telling whether it asked the
+    /// locks dropped.
+    fn abort(output: Result<(), MboxEntryAppendError>) -> (Result<(), MboxClientError>, bool) {
+        let coroutine = pin!(abort_failed(Io::<MboxLocks>::new(), output));
+        let mut buffer = ReadBufferNone::default();
+        let mut pump = Pump::<MboxLocks, _, _>::new(coroutine, &mut buffer);
+        let mut aborted = false;
+
+        loop {
+            match pump.resume() {
+                PumpState::Yielded {
+                    request: MboxLocksYield::Abort(()),
+                    answer,
+                } => {
+                    assert!(!aborted, "the locks dropped twice");
+                    aborted = true;
+                    answer.reply(<MboxLocks as Yields<MboxLocksAbort>>::reply(()));
+                }
+                PumpState::Yielded { .. } => panic!("a request other than the abort"),
+                PumpState::Complete(output) => break (output, aborted),
+            }
+        }
+    }
+
+    /// A write command whose coroutine failed, its locks maybe left
+    /// taken, asks the host to drop them; a successful one does not.
+    #[test]
+    fn a_failed_write_command_drops_the_locks_it_left() {
+        let replaced = MboxEntryAppendError::Replaced(MboxFsPath::new("box"));
+        let (output, aborted) = abort(Err(replaced));
+        assert!(aborted);
+        assert!(matches!(
+            output,
+            Err(MboxClientError::EntryAppend(
+                MboxEntryAppendError::Replaced(_)
+            ))
+        ));
+
+        let (output, aborted) = abort(Ok(()));
+        assert!(!aborted);
+        assert!(output.is_ok());
+    }
+
+    /// A configured directory holds the temporary files alone; without
+    /// one, the rewrite tries the directory of the mbox, then the
+    /// fallback.
+    #[test]
+    fn a_temp_file_falls_back_to_the_system_directory() {
+        let mut session = MboxSession::new("root");
+        assert_eq!(session.temp_dirs(), (None, None));
+
+        session.temp_fallback_dir = Some(MboxFsPath::new("/tmp"));
+        assert_eq!(session.temp_dirs(), (None, Some(MboxFsPath::new("/tmp"))));
+
+        session.temp_dir = Some(MboxFsPath::new("elsewhere"));
+        assert_eq!(
+            session.temp_dirs(),
+            (Some(MboxFsPath::new("elsewhere")), None)
+        );
+    }
 }

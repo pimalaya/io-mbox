@@ -18,6 +18,9 @@ use alloc::{string::String, vec::Vec};
 
 use sha2::{Digest, Sha256};
 
+#[cfg(feature = "serde")]
+use serde::{Deserialize, Serialize};
+
 use crate::{coroutine::MboxFileMeta, entry::MboxEntry, scan::MboxScannerOptions};
 
 /// How many bytes at the end of the file [`MboxIndex::tail`] covers.
@@ -25,7 +28,7 @@ pub(crate) const TAIL_LEN: u64 = 4096;
 
 /// The entries of an mbox file and the file state they describe.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct MboxIndex {
     /// The file stat at scan time.
     pub meta: MboxFileMeta,
@@ -78,7 +81,11 @@ pub(crate) fn tail_range(size: u64) -> (u64, usize) {
 
 #[cfg(test)]
 mod tests {
-    use crate::index::{tail_hash, tail_range};
+    use crate::{
+        coroutine::MboxFileMeta,
+        entry::MboxEntry,
+        index::{MboxIndex, tail_hash, tail_range},
+    };
 
     #[test]
     fn tail_helpers() {
@@ -86,5 +93,33 @@ mod tests {
         assert_eq!(tail_range(10_000), (10_000 - 4096, 4096));
         assert_eq!(tail_hash(b"").len(), 32);
         assert_ne!(tail_hash(b"a"), tail_hash(b"b"));
+    }
+
+    #[test]
+    fn lookups() {
+        let index = MboxIndex {
+            entries: vec![
+                MboxEntry {
+                    id: "a".into(),
+                    pseudo: true,
+                    ..Default::default()
+                },
+                MboxEntry {
+                    id: "b".into(),
+                    offset: 10,
+                    ..Default::default()
+                },
+            ],
+            meta: MboxFileMeta {
+                size: 20,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert_eq!(index.get("b").map(|e| e.offset), Some(10));
+        assert!(index.get("c").is_none());
+        assert_eq!(index.messages().count(), 1);
+        assert_eq!(index.next_offset(0), 10);
+        assert_eq!(index.next_offset(1), 20);
     }
 }

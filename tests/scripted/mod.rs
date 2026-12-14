@@ -1,8 +1,10 @@
-//! # Scripted hosts
+//! # Hand driver
 //!
-//! Each request a coroutine asks goes to a closure as an [`Ask`], which
-//! answers it with a [`Reply`]: [`script`] checks the requests against a
-//! list of steps, [`MemFs`] answers them from files held in memory.
+//! The one hand driver of the crate's tests: each request a coroutine
+//! asks goes to a closure as an [`Ask`], which answers it with a
+//! [`Reply`], in process, with no catalogue and no host: [`script`]
+//! checks the requests against a list of steps, [`MemFs`] answers them
+//! from files held in memory.
 
 #![allow(dead_code)]
 
@@ -13,7 +15,7 @@ use std::collections::BTreeMap;
 use io_free::{
     buffer::ReadBufferNone,
     io::Io,
-    pump::{Pump, PumpState},
+    pump::{Answer as PumpAnswer, Pump, PumpState},
     vocab::Yields,
 };
 use io_fs::{
@@ -180,7 +182,7 @@ pub fn script<F: Future>(coroutine: F, steps: &[(Ask, Reply)]) -> F::Output {
     output
 }
 
-type Answer<'a, 'b> = io_free::pump::Answer<'a, Mbox, &'b mut ReadBufferNone>;
+type Answer<'a, 'b> = PumpAnswer<'a, Mbox, &'b mut ReadBufferNone>;
 
 fn unit(reply: Reply) -> Result<(), FsError> {
     match reply {

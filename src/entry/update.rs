@@ -47,12 +47,13 @@
 //!     time::{SystemTime, UNIX_EPOCH},
 //! };
 //!
+//! use io_free::app;
 //! use io_mbox::{
 //!     client::{MboxRun, MboxSession},
 //!     entry::update::MboxEntryUpdateEdit,
 //! };
 //!
-//! io_free::app! {
+//! app! {
 //!     fs: io_mbox::lock::host;
 //!     time: io_time_std;
 //! }
@@ -950,11 +951,21 @@ fn renumber(entries: &mut [MboxEntry]) {
 
 #[cfg(test)]
 mod tests {
-    use alloc::{collections::BTreeMap, string::String, vec::Vec};
+    use core::error::Error;
 
-    use crate::entry::{
-        MboxSpan,
-        update::{MboxEntryUpdateEdit, locate, strip_spans},
+    use alloc::{
+        boxed::Box,
+        collections::BTreeMap,
+        string::{String, ToString},
+        vec::Vec,
+    };
+
+    use crate::{
+        entry::{
+            MboxEntry, MboxSpan,
+            update::{MboxEntryUpdateEdit, MboxEntryUpdateError, locate, renumber, strip_spans},
+        },
+        path::MboxFsPath,
     };
 
     #[test]
@@ -987,5 +998,41 @@ mod tests {
         let located = locate(seen, &mut edits);
         assert_eq!(visits, 4, "the pass stops once every edit is found");
         assert_eq!(located.into_keys().collect::<Vec<_>>(), [3]);
+    }
+
+    #[test]
+    fn removing_a_duplicate_renumbers() {
+        let entry = |id: &str| MboxEntry {
+            id: id.into(),
+            ..Default::default()
+        };
+        let mut entries = [entry("h-2"), entry("h-3"), entry("k")];
+        renumber(&mut entries);
+        let ids: Vec<&str> = entries.iter().map(|entry| entry.id.as_str()).collect();
+        assert_eq!(ids, ["h", "h-2", "k"]);
+    }
+
+    #[test]
+    fn an_interrupted_copy_back_names_its_temp_file_and_offset() {
+        let err = MboxEntryUpdateError::Interrupted {
+            source: Box::new(MboxEntryUpdateError::NotFound(MboxFsPath::new("gone"))),
+            temp: MboxFsPath::new(".io-mbox-0-0"),
+            path: MboxFsPath::new("box"),
+            offset: 0,
+        };
+
+        let message = err.to_string();
+        assert!(
+            message.contains("temporary file kept at .io-mbox-0-0"),
+            "{message}"
+        );
+        assert!(
+            message.ends_with("it holds box from offset 0 on"),
+            "{message}"
+        );
+
+        let source = Error::source(&err).expect("the failure is the source");
+        let source = source.to_string();
+        assert!(!message.contains(&source), "{message} repeats {source}");
     }
 }

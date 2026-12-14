@@ -23,6 +23,9 @@ use core::{error::Error, fmt};
 
 use alloc::{collections::BTreeSet, string::String, vec::Vec};
 
+#[cfg(feature = "serde")]
+use serde::{Deserialize, Serialize};
+
 use crate::header;
 
 /// Header fields [`MboxFlags::to_header`] writes, lowercase.
@@ -71,7 +74,7 @@ impl Error for MboxKeywordError {}
 
 /// One flag of an mbox message.
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub enum MboxFlag {
     /// `Status: R`, the message was read.
     Seen,
@@ -106,7 +109,7 @@ impl fmt::Display for MboxFlag {
 
 /// A custom keyword, checked to read back as written from `X-Keywords`.
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[cfg_attr(feature = "serde", serde(try_from = "String", into = "String"))]
 pub struct MboxKeyword(String);
 
@@ -154,7 +157,7 @@ impl fmt::Display for MboxKeyword {
 
 /// The flag set of an mbox message.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct MboxFlags(pub BTreeSet<MboxFlag>);
 
 impl MboxFlags {
@@ -339,5 +342,153 @@ impl Extend<MboxFlag> for MboxFlags {
 impl From<MboxKeyword> for String {
     fn from(keyword: MboxKeyword) -> Self {
         keyword.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::string::ToString;
+
+    use crate::flag::{MboxFlag, MboxFlags, MboxKeyword, MboxKeywordError};
+
+    fn flags(list: &[MboxFlag]) -> MboxFlags {
+        list.iter().cloned().collect()
+    }
+
+    fn keyword(keyword: &str) -> MboxFlag {
+        MboxFlag::Keyword(MboxKeyword::new(keyword).unwrap())
+    }
+
+    #[test]
+    fn a_keyword_that_would_not_read_back_is_refused() {
+        let forged = "x\n\nFrom z@z Mon Jan  1 00:00:00 2024\nSubject: forged";
+        for bad in [
+            "a b", "a,b", "a\tb", "a\r", forged, "a\0", "\u{7f}", "\u{85}a",
+        ] {
+            let err = MboxKeyword::new(bad).unwrap_err();
+            assert_eq!(err, MboxKeywordError::Unwritable(bad.into()), "{bad:?}");
+        }
+        for bad in ["\u{a0}a", "a\u{2003}"] {
+            assert!(MboxKeyword::new(bad).is_err(), "{bad:?}");
+        }
+        assert_eq!(MboxKeyword::new(""), Err(MboxKeywordError::Empty));
+        let long = "a".repeat(256);
+        assert_eq!(MboxKeyword::new(long), Err(MboxKeywordError::TooLong(256)));
+
+        let longest = "a".repeat(255);
+        for good in [
+            "$Label1",
+            "\\Custom",
+            "caf\u{e9}",
+            "a\u{a0}b",
+            longest.as_str(),
+        ] {
+            let set = flags(&[keyword(good), MboxFlag::Seen]);
+            assert_eq!(MboxFlags::from_header(&set.to_header(true)), set);
+            let keys = set.to_mozilla_keys(false);
+            assert_eq!(MboxFlags::from_header(&keys), flags(&[keyword(good)]));
+        }
+    }
+
+    #[test]
+    fn a_field_token_that_is_no_keyword_is_left_out() {
+        let block = b"X-Keywords: ok \x01bad also,\xc2\x85nel\n";
+        let expected = flags(&[keyword("ok"), keyword("also")]);
+        assert_eq!(MboxFlags::from_header(block), expected);
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn a_keyword_is_checked_when_deserialized() {
+        use serde::{
+            Deserialize,
+            de::{IntoDeserializer, value::Error},
+        };
+
+        let good: Result<MboxKeyword, Error> = MboxKeyword::deserialize("a".into_deserializer());
+        assert_eq!(good.unwrap().as_str(), "a");
+        let bad: Result<MboxKeyword, Error> = MboxKeyword::deserialize("a b".into_deserializer());
+        assert!(bad.is_err());
+    }
+
+    #[test]
+    fn c_client_fields_parse() {
+        let block = b"Subject: x\nStatus: RO\nX-Status: AFTD\nX-Keywords: $Label1, work\n  junk\n";
+        let expected = flags(&[
+            MboxFlag::Seen,
+            MboxFlag::Old,
+            MboxFlag::Answered,
+            MboxFlag::Flagged,
+            MboxFlag::Draft,
+            MboxFlag::Deleted,
+            keyword("$Label1"),
+            keyword("work"),
+            keyword("junk"),
+        ]);
+        assert_eq!(MboxFlags::from_header(block), expected);
+    }
+
+    #[test]
+    fn mozilla_fields_are_a_fallback() {
+        let block = b"X-Mozilla-Status: 0005\nX-Mozilla-Keys: todo\n";
+        let expected = flags(&[MboxFlag::Seen, MboxFlag::Flagged, keyword("todo")]);
+        assert_eq!(MboxFlags::from_header(block), expected);
+
+        let block = b"X-Mozilla-Status: 000a\nStatus: O\n";
+        assert_eq!(MboxFlags::from_header(block), flags(&[MboxFlag::Old]));
+
+        let block = b"X-Mozilla-Status: zz\n";
+        assert!(MboxFlags::from_header(block).is_empty());
+
+        let block = b"Status: RXO\nX-Status: ZF\n";
+        let expected = flags(&[MboxFlag::Seen, MboxFlag::Old, MboxFlag::Flagged]);
+        assert_eq!(MboxFlags::from_header(block), expected);
+    }
+
+    #[test]
+    fn header_round_trips() {
+        let all = flags(&[
+            MboxFlag::Seen,
+            MboxFlag::Old,
+            MboxFlag::Answered,
+            MboxFlag::Flagged,
+            MboxFlag::Draft,
+            MboxFlag::Deleted,
+            keyword("a"),
+            keyword("b"),
+        ]);
+        let header = all.to_header(false);
+        assert_eq!(
+            header,
+            b"Status: RO\nX-Status: AFTD\nX-Keywords: a b\n".as_slice()
+        );
+        assert_eq!(MboxFlags::from_header(&header), all);
+
+        let header = flags(&[MboxFlag::Flagged]).to_header(true);
+        assert_eq!(header, b"X-Status: F\r\n".as_slice());
+        assert!(MboxFlags::default().to_header(false).is_empty());
+    }
+
+    #[test]
+    fn set_operations() {
+        let mut set = MboxFlags::default();
+        assert!(set.insert(MboxFlag::Seen));
+        assert!(!set.insert(MboxFlag::Seen));
+        assert!(set.contains(&MboxFlag::Seen));
+        set.extend([MboxFlag::Draft]);
+        assert_eq!(set.iter().count(), 2);
+        assert!(set.remove(&MboxFlag::Seen));
+        assert!(!set.remove(&MboxFlag::Seen));
+        assert_eq!(keyword("k").to_string(), "k");
+        assert_eq!(MboxFlag::Deleted.to_string(), "deleted");
+        for (flag, name) in [
+            (MboxFlag::Seen, "seen"),
+            (MboxFlag::Old, "old"),
+            (MboxFlag::Answered, "answered"),
+            (MboxFlag::Flagged, "flagged"),
+            (MboxFlag::Draft, "draft"),
+        ] {
+            assert_eq!(flag.to_string(), name);
+        }
     }
 }

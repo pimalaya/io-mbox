@@ -1,7 +1,7 @@
 //! # Entries
 //!
 //! Reading, appending, rewriting, copying and moving messages, and the
-//! range copy under the rewrites, on the scripted hosts.
+//! range copy under the rewrites, driven by hand.
 
 extern crate alloc;
 
@@ -16,7 +16,6 @@ mod append {
 
     use io_mbox::{
         entry::{MboxEntry, append::*},
-        flag::{MboxFlag, MboxFlags},
         format::MboxFormat,
         lock::MboxLockOptions,
         path::MboxFsPath,
@@ -63,28 +62,6 @@ mod append {
     }
 
     #[test]
-    fn appends_to_an_empty_file() {
-        let mut file = Vec::new();
-        let mut one = item(b"From: A <a@b.c>\nSubject: x\nStatus: RO\n\nFrom here\n");
-        one.flags = MboxFlags::from_iter([MboxFlag::Flagged]);
-        let entries = run(
-            &mut file,
-            vec![one, item(b"Subject: y\n\nno newline")],
-            unlocked(),
-        )
-        .unwrap();
-        assert_eq!(
-            file,
-            b"From a@b.c Thu Jan  1 00:00:00 1970\nFrom: A <a@b.c>\nSubject: x\nX-Status: F\n\n>From here\n\n\
-From MAILER-DAEMON Thu Jan  1 00:00:00 1970\nSubject: y\n\nno newline\n\n"
-                .as_slice()
-        );
-        assert_eq!(entries.len(), 2);
-        assert!(entries[0].flags.contains(&MboxFlag::Flagged));
-        assert_eq!(entries[1].offset, 88);
-    }
-
-    #[test]
     fn pads_the_previous_message() {
         for (before, pad) in [
             (b"x".as_slice(), b"\n\n".as_slice()),
@@ -116,16 +93,6 @@ From MAILER-DAEMON Thu Jan  1 00:00:00 1970\nSubject: y\n\nno newline\n\n"
     }
 
     #[test]
-    fn a_sender_too_long_for_the_from_line_is_replaced() {
-        let mut file = Vec::new();
-        let contents = format!("From: <{}@b.c>\nSubject: x\n\nbody\n", "a".repeat(4096));
-        let entries = run(&mut file, vec![item(contents.as_bytes())], unlocked()).unwrap();
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].sender, "MAILER-DAEMON");
-        assert!(file.starts_with(b"From MAILER-DAEMON Thu Jan  1 00:00:00 1970\n"));
-    }
-
-    #[test]
     fn a_message_that_does_not_read_back_as_one_is_refused() {
         let opts = MboxEntryAppendOptions {
             format: MboxFormat::MboxCl2,
@@ -139,50 +106,6 @@ From MAILER-DAEMON Thu Jan  1 00:00:00 1970\nSubject: y\n\nno newline\n\n"
         let result = run(&mut file, vec![one, two], opts);
         assert!(matches!(result, Err(MboxEntryAppendError::Unreadable(1))));
         assert_eq!(file, before);
-    }
-
-    #[test]
-    fn content_length_variants() {
-        let mut file = Vec::new();
-        let opts = MboxEntryAppendOptions {
-            format: MboxFormat::MboxCl2,
-            ..unlocked()
-        };
-        run(
-            &mut file,
-            vec![item(b"Content-Length: 99\nReturn-Path: <r@s>\n\nFrom x\n")],
-            opts,
-        )
-        .unwrap();
-        assert_eq!(
-            file,
-            b"From r@s Thu Jan  1 00:00:00 1970\nReturn-Path: <r@s>\nContent-Length: 7\n\nFrom x\n\n".as_slice()
-        );
-
-        let mut file = Vec::new();
-        let opts = MboxEntryAppendOptions {
-            format: MboxFormat::MboxCl,
-            ..unlocked()
-        };
-        run(&mut file, vec![item(b"Subject: none")], opts).unwrap();
-        assert_eq!(
-            file,
-            b"From MAILER-DAEMON Thu Jan  1 00:00:00 1970\nSubject: none\nContent-Length: 0\n\n\n"
-                .as_slice()
-        );
-    }
-
-    #[test]
-    fn crlf_messages_are_stored_with_lf() {
-        let mut file = Vec::new();
-        let mut one = item(b"Subject: x\r\n\r\nbody\r\nlone\rcr\r\n");
-        one.flags = MboxFlags::from_iter([MboxFlag::Seen]);
-        let entries = run(&mut file, vec![one], unlocked()).unwrap();
-        assert_eq!(
-            file,
-            b"From MAILER-DAEMON Thu Jan  1 00:00:00 1970\nSubject: x\nStatus: R\n\nbody\nlone\rcr\n\n".as_slice()
-        );
-        assert!(!entries[0].crlf);
     }
 
     #[test]
@@ -283,25 +206,6 @@ From MAILER-DAEMON Thu Jan  1 00:00:00 1970\nSubject: y\n\nno newline\n\n"
                 Ask::FcntlUnlock("mbox".into()),
                 Ask::DotlockRemove("mbox.lock".into()),
             ]
-        );
-    }
-
-    #[test]
-    fn a_from_line_without_date_takes_the_wall_clock_given() {
-        let mut fs = MemFs::mbox(b"");
-        let path = MboxFsPath::new("mbox");
-        let item = MboxEntryAppendItem {
-            contents: b"Subject: x\n\nbody\n".to_vec(),
-            ..Default::default()
-        };
-        let now = Duration::from_secs(86_400);
-        let (items, opts) = ([item], unlocked());
-        let append = mbox_entry_append(IO, &path, &items, &opts, now);
-        let entries = host(append, |ask| fs.answer(ask)).unwrap();
-        assert_eq!(entries[0].timestamp, 86_400);
-        assert!(
-            fs.bytes()
-                .starts_with(b"From MAILER-DAEMON Fri Jan  2 00:00:00 1970\n")
         );
     }
 }
@@ -658,18 +562,6 @@ body three
             b"From c@d Mon Jan  1 00:00:00 2024\nSubject: two\n\nbody two\n\n".as_slice()
         );
         assert_eq!(out.index.entries, scan(fs.mbox()));
-    }
-
-    #[test]
-    fn removing_a_duplicate_renumbers() {
-        let one = b"From a@b Mon Jan  1 00:00:00 2024\nSubject: x\n\nbody\n\n";
-        let bytes = [one.as_slice(), one, one].concat();
-        let entries = scan(&bytes);
-        let mut fs = memfs(&bytes);
-        let edits = BTreeMap::from([(entries[0].id.clone(), MboxEntryUpdateEdit::Remove)]);
-        let out = fs.run(edits, 4096).unwrap();
-        assert_eq!(out.index.entries, scan(fs.mbox()));
-        assert_eq!(out.index.entries[1].id, entries[1].id);
     }
 
     #[test]
@@ -1051,6 +943,131 @@ body three
             "{result:?}"
         );
         assert_eq!(fs.files.len(), 1, "temp file removed");
+        assert_eq!(fs.mbox(), MBOX);
+    }
+
+    /// When another program replaces the mbox during a locked rewrite.
+    #[derive(Clone, Copy, Debug)]
+    enum Replace {
+        /// Once the temporary file is created, before it is filled.
+        Fill,
+        /// At the first write of the copy back.
+        CopyBack,
+        /// Right after the first write of the copy back.
+        HalfWay,
+    }
+
+    /// Removes the first message of [`MBOX`] in 8-byte reads, the host
+    /// answering each request on the mbox from `when` on as a replaced
+    /// one: [`FsError::Replaced`].
+    fn update_replaced(
+        fs: &mut Fs,
+        when: Replace,
+    ) -> Result<MboxEntryUpdateOutput, MboxEntryUpdateError> {
+        let entries = scan(MBOX);
+        let edits = BTreeMap::from([(entries[0].id.clone(), MboxEntryUpdateEdit::Remove)]);
+        let opts = MboxEntryUpdateOptions {
+            lock: unlocked(),
+            chunk_size: Some(8),
+            ..Default::default()
+        };
+        let path = MboxFsPath::new("mbox");
+        let update = mbox_entry_update(IO, &path, &edits, None, &opts, Duration::ZERO);
+
+        let mut replaced = false;
+        host(update, |ask| {
+            let on_mbox = match &ask {
+                Ask::ReadRange { path, .. }
+                | Ask::WriteRange { path, .. }
+                | Ask::Truncate { path, .. }
+                | Ask::Sync(path)
+                | Ask::Meta(path) => path == "mbox",
+                _ => false,
+            };
+
+            if on_mbox && replaced {
+                return Reply::Fail(FsError::Replaced);
+            }
+
+            match (&ask, when) {
+                (Ask::FileWrite { path, .. }, Replace::Fill) if path == TEMP => replaced = true,
+                (Ask::WriteRange { path, .. }, Replace::CopyBack) if path == "mbox" => {
+                    return Reply::Fail(FsError::Replaced);
+                }
+                (Ask::WriteRange { path, .. }, Replace::HalfWay) if path == "mbox" => {
+                    replaced = true;
+                }
+                _ => {}
+            }
+
+            fs.answer(ask)
+        })
+    }
+
+    /// Another program replacing the mbox during a locked rewrite (a
+    /// compaction ignoring the locks): the rewrite reports the mbox
+    /// replaced, keeping its temporary file exactly when the copy back
+    /// wrote.
+    #[test]
+    fn a_replacement_during_a_locked_update_leaves_the_new_file_whole() {
+        for when in [Replace::Fill, Replace::CopyBack] {
+            let mut fs = memfs(MBOX);
+            let result = update_replaced(&mut fs, when);
+            assert!(
+                matches!(&result, Err(MboxEntryUpdateError::Replaced(mbox)) if mbox.as_str() == "mbox"),
+                "{when:?}: {result:?}"
+            );
+            assert_eq!(fs.files.len(), 1, "{when:?}: temp file removed");
+            assert_eq!(fs.mbox(), MBOX, "{when:?}");
+        }
+
+        let mut fs = memfs(MBOX);
+        let result = update_replaced(&mut fs, Replace::HalfWay);
+        let Err(MboxEntryUpdateError::Interrupted { source, temp, .. }) = &result else {
+            panic!("expected the temporary file kept, got {result:?}");
+        };
+        assert!(matches!(**source, MboxEntryUpdateError::Replaced(_)));
+        assert_eq!(temp.as_str(), TEMP);
+        assert!(fs.files.contains_key(TEMP), "temp file kept for recovery");
+    }
+
+    /// The host interrupting a rewrite once it wrote its temporary file:
+    /// the rewrite asks nothing more, and its error names the file.
+    #[test]
+    fn an_interrupted_rewrite_names_its_temp_file() {
+        let mut fs = memfs(MBOX);
+        let entries = scan(MBOX);
+        let edits = BTreeMap::from([(entries[0].id.clone(), MboxEntryUpdateEdit::Remove)]);
+        let opts = MboxEntryUpdateOptions {
+            lock: unlocked(),
+            chunk_size: Some(8),
+            ..Default::default()
+        };
+        let path = MboxFsPath::new("mbox");
+        let update = mbox_entry_update(IO, &path, &edits, None, &opts, Duration::ZERO);
+
+        let mut temp_written = false;
+        let mut interrupted = false;
+        let result = host(update, |ask| {
+            assert!(!interrupted, "asked {ask:?} once interrupted");
+            match &ask {
+                Ask::WriteRange { path, .. } if path == TEMP => temp_written = true,
+                Ask::ReadRange { .. } if temp_written => {
+                    interrupted = true;
+                    return Reply::Fail(FsError::Interrupted);
+                }
+                _ => {}
+            }
+            fs.answer(ask)
+        });
+
+        let err = result.unwrap_err();
+        let MboxEntryUpdateError::TempLeft { temp, .. } = &err else {
+            panic!("expected the temporary file named, got {err:?}");
+        };
+        assert_eq!(temp.as_str(), TEMP);
+        assert!(err.to_string().contains(TEMP));
+        assert!(fs.files.contains_key(TEMP), "temp file left to the host");
         assert_eq!(fs.mbox(), MBOX);
     }
 

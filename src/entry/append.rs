@@ -24,12 +24,13 @@
 //! # {
 //! use std::time::{SystemTime, UNIX_EPOCH};
 //!
+//! use io_free::app;
 //! use io_mbox::{
 //!     client::{MboxRun, MboxSession},
 //!     entry::append::MboxEntryAppendItem,
 //! };
 //!
-//! io_free::app! {
+//! app! {
 //!     fs: io_mbox::lock::host;
 //!     time: io_time_std;
 //! }
@@ -420,4 +421,106 @@ pub(crate) fn strip_fields(head: &[u8], names: &[&str]) -> Vec<u8> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::{format, vec, vec::Vec};
+
+    use crate::{
+        entry::{
+            MboxEntry,
+            append::{MboxEntryAppendItem, render},
+        },
+        flag::{MboxFlag, MboxFlags},
+        format::MboxFormat,
+        scan::MboxScanner,
+    };
+
+    fn item(contents: &[u8]) -> MboxEntryAppendItem {
+        MboxEntryAppendItem {
+            contents: contents.to_vec(),
+            timestamp: Some(0),
+            ..Default::default()
+        }
+    }
+
+    fn scan(bytes: &[u8]) -> Vec<MboxEntry> {
+        let mut scanner = MboxScanner::new(0, Default::default());
+        let mut entries = scanner.feed(bytes);
+        entries.extend(scanner.finish());
+        entries
+    }
+
+    #[test]
+    fn appends_to_an_empty_file() {
+        let mut one = item(b"From: A <a@b.c>\nSubject: x\nStatus: RO\n\nFrom here\n");
+        one.flags = MboxFlags::from_iter([MboxFlag::Flagged]);
+        let two = item(b"Subject: y\n\nno newline");
+
+        let mut file = render(&one, MboxFormat::MboxRd, 0);
+        assert_eq!(file.len(), 88);
+        file.extend(render(&two, MboxFormat::MboxRd, 0));
+        assert_eq!(
+            file,
+            b"From a@b.c Thu Jan  1 00:00:00 1970\nFrom: A <a@b.c>\nSubject: x\nX-Status: F\n\n>From here\n\n\
+From MAILER-DAEMON Thu Jan  1 00:00:00 1970\nSubject: y\n\nno newline\n\n"
+                .as_slice()
+        );
+
+        let entries = scan(&file);
+        assert_eq!(entries.len(), 2);
+        assert!(entries[0].flags.contains(&MboxFlag::Flagged));
+        assert_eq!(entries[1].offset, 88);
+    }
+
+    #[test]
+    fn a_sender_too_long_for_the_from_line_is_replaced() {
+        let contents = format!("From: <{}@b.c>\nSubject: x\n\nbody\n", "a".repeat(4096));
+        let file = render(&item(contents.as_bytes()), MboxFormat::MboxRd, 0);
+        assert!(file.starts_with(b"From MAILER-DAEMON Thu Jan  1 00:00:00 1970\n"));
+
+        let entries = scan(&file);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].sender, "MAILER-DAEMON");
+    }
+
+    #[test]
+    fn content_length_variants() {
+        let one = item(b"Content-Length: 99\nReturn-Path: <r@s>\n\nFrom x\n");
+        assert_eq!(
+            render(&one, MboxFormat::MboxCl2, 0),
+            b"From r@s Thu Jan  1 00:00:00 1970\nReturn-Path: <r@s>\nContent-Length: 7\n\nFrom x\n\n".as_slice()
+        );
+
+        let two = item(b"Subject: none");
+        assert_eq!(
+            render(&two, MboxFormat::MboxCl, 0),
+            b"From MAILER-DAEMON Thu Jan  1 00:00:00 1970\nSubject: none\nContent-Length: 0\n\n\n"
+                .as_slice()
+        );
+    }
+
+    #[test]
+    fn crlf_messages_are_stored_with_lf() {
+        let mut one = item(b"Subject: x\r\n\r\nbody\r\nlone\rcr\r\n");
+        one.flags = MboxFlags::from_iter([MboxFlag::Seen]);
+        let file = render(&one, MboxFormat::MboxRd, 0);
+        assert_eq!(
+            file,
+            b"From MAILER-DAEMON Thu Jan  1 00:00:00 1970\nSubject: x\nStatus: R\n\nbody\nlone\rcr\n\n".as_slice()
+        );
+        assert!(!scan(&file)[0].crlf);
+    }
+
+    #[test]
+    fn a_from_line_without_date_takes_the_wall_clock_given() {
+        let item = MboxEntryAppendItem {
+            contents: vec![],
+            ..Default::default()
+        };
+        let file = render(&item, MboxFormat::MboxRd, 86_400);
+        assert!(file.starts_with(b"From MAILER-DAEMON Fri Jan  2 00:00:00 1970\n"));
+        assert_eq!(scan(&file)[0].timestamp, 86_400);
+    }
 }

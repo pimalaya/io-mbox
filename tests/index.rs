@@ -1,45 +1,20 @@
 //! # Index
 //!
-//! The index lookups and its sync on the scripted host.
+//! The index sync, driven by hand.
 
 extern crate alloc;
 
 mod scripted;
 
-mod index {
-    use io_mbox::{coroutine::MboxFileMeta, entry::MboxEntry, index::MboxIndex};
-
-    #[test]
-    fn lookups() {
-        let index = MboxIndex {
-            entries: vec![
-                MboxEntry {
-                    id: "a".into(),
-                    pseudo: true,
-                    ..Default::default()
-                },
-                MboxEntry {
-                    id: "b".into(),
-                    offset: 10,
-                    ..Default::default()
-                },
-            ],
-            meta: MboxFileMeta {
-                size: 20,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        assert_eq!(index.get("b").map(|e| e.offset), Some(10));
-        assert!(index.get("c").is_none());
-        assert_eq!(index.messages().count(), 1);
-        assert_eq!(index.next_offset(0), 10);
-        assert_eq!(index.next_offset(1), 20);
-    }
-}
-
 mod sync {
+    use core::time::Duration;
+
     use alloc::vec::Vec;
+
+    use io_fs::{
+        FsError,
+        path::{FsKind, FsMeta},
+    };
 
     use io_mbox::{
         coroutine::MboxFileMeta,
@@ -68,8 +43,8 @@ mod sync {
     }
 
     fn reply(meta: MboxFileMeta) -> Reply {
-        Reply::Meta(io_fs::path::FsMeta {
-            kind: io_fs::path::FsKind::File,
+        Reply::Meta(FsMeta {
+            kind: FsKind::File,
             len: meta.size,
             modified: None,
             inode: meta.inode,
@@ -188,7 +163,7 @@ mod sync {
                     reads.push((offset, len));
                     match reads.len() {
                         1 => Reply::Bytes(b"tail".to_vec()),
-                        _ => Reply::Fail(io_fs::FsError::Interrupted),
+                        _ => Reply::Fail(FsError::Interrupted),
                     }
                 }
                 ask => panic!("unexpected {ask:?}"),
@@ -206,7 +181,7 @@ mod sync {
         let path = MboxFsPath::new("x");
         let opts = MboxIndexSyncOptions::default();
         let sync = mbox_index_sync(IO, &path, None, &opts);
-        let err = host(sync, |_| Reply::Fail(io_fs::FsError::PermissionDenied));
+        let err = host(sync, |_| Reply::Fail(FsError::PermissionDenied));
         assert!(matches!(err, Err(MboxIndexSyncError::Fs(err)) if err.path.as_str() == "x"));
     }
 
@@ -227,10 +202,10 @@ mod sync {
         };
         let sync = mbox_index_sync(IO, &path, None, &opts);
         let out = host(sync, |ask| match ask {
-            Ask::Meta(_) => Reply::Meta(io_fs::path::FsMeta {
-                kind: io_fs::path::FsKind::File,
+            Ask::Meta(_) => Reply::Meta(FsMeta {
+                kind: FsKind::File,
                 len: file.len() as u64,
-                modified: Some(core::time::Duration::from_secs(version)),
+                modified: Some(Duration::from_secs(version)),
                 inode: 0,
             }),
             Ask::ReadRange { offset, len, .. } => {

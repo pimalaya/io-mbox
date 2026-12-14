@@ -273,92 +273,11 @@ fn a_move_keeps_a_message_whose_sender_no_from_line_can_carry() {
     assert_eq!(message.contents, b"Subject: long\n\nbody\n");
 }
 
-#[test]
-fn a_name_leaving_the_root_is_refused() {
-    let tmp = tempdir().unwrap();
-    let mut disk = disk(&tmp);
-    disk.app
-        .mbox_create_by_name(&disk.session, "inside")
-        .unwrap();
-    let inside = tmp.path().join("mail/inside");
-    let outside = tmp.path().join("notes");
-    let notes = b"From a@b Mon Jan  1 00:00:00 2024\n\nx\n";
-    fs::write(&outside, notes).unwrap();
-
-    fn refused<T>(result: Result<T, MboxClientError>) -> bool {
-        matches!(result, Err(MboxClientError::InvalidName(_)))
-    }
-
-    for name in [
-        "../notes",
-        "inside/../../notes",
-        "./inside",
-        "inside/.",
-        "..",
-        ".",
-        "",
-        "in\0side",
-    ] {
-        assert!(
-            refused(disk.app.mbox_delete_by_name(&disk.session, name, now())),
-            "{name:?}"
-        );
-        assert!(
-            refused(disk.app.mbox_rename_by_name(&disk.session, name, "renamed")),
-            "{name:?}"
-        );
-        assert!(
-            refused(disk.app.mbox_rename_by_name(&disk.session, "inside", name)),
-            "{name:?}"
-        );
-        assert!(
-            refused(disk.app.mbox_create_by_name(&disk.session, name)),
-            "{name:?}"
-        );
-        assert!(
-            refused(disk.app.mbox_entry_append_by_name(
-                &disk.session,
-                name,
-                vec![item("x")],
-                now()
-            )),
-            "{name:?}"
-        );
-        assert!(
-            refused(disk.app.mbox_entry_update_by_name(
-                &disk.session,
-                name,
-                BTreeMap::new(),
-                None,
-                now()
-            )),
-            "{name:?}"
-        );
-        assert!(
-            refused(disk.app.mbox_entry_copy_by_name(
-                &disk.session,
-                "inside",
-                name,
-                Vec::new(),
-                now()
-            )),
-            "{name:?}"
-        );
-        assert!(
-            refused(disk.app.mbox_index_sync_by_name(&disk.session, name, None)),
-            "{name:?}"
-        );
-    }
-
-    assert!(inside.exists());
-    assert_eq!(fs::read(&outside).unwrap(), notes);
-    let left: Vec<_> = fs::read_dir(tmp.path()).unwrap().collect();
-    assert_eq!(left.len(), 2, "nothing created beside the root");
-}
-
 #[cfg(unix)]
 #[test]
 fn a_listing_walks_each_directory_once() {
+    use std::os::unix::fs::symlink;
+
     let tmp = tempdir().unwrap();
     let mut disk = disk(&tmp);
     let root = tmp.path().join("mail");
@@ -369,11 +288,11 @@ fn a_listing_walks_each_directory_once() {
     fs::create_dir(tmp.path().join("far")).unwrap();
     fs::write(tmp.path().join("far/c"), b"").unwrap();
 
-    std::os::unix::fs::symlink(&root, root.join("sub/up")).unwrap();
-    std::os::unix::fs::symlink(&root, root.join("again")).unwrap();
-    std::os::unix::fs::symlink(root.join("sub"), root.join("twin")).unwrap();
-    std::os::unix::fs::symlink(tmp.path().join("far"), root.join("far")).unwrap();
-    std::os::unix::fs::symlink(root.join("a"), root.join("alias")).unwrap();
+    symlink(&root, root.join("sub/up")).unwrap();
+    symlink(&root, root.join("again")).unwrap();
+    symlink(root.join("sub"), root.join("twin")).unwrap();
+    symlink(tmp.path().join("far"), root.join("far")).unwrap();
+    symlink(root.join("a"), root.join("alias")).unwrap();
 
     let names: Vec<String> = disk
         .app
@@ -383,64 +302,6 @@ fn a_listing_walks_each_directory_once() {
         .map(|m| m.name.to_string())
         .collect();
     assert_eq!(names, ["a", "alias", "far/c", "sub/b"]);
-}
-
-#[test]
-fn a_mailbox_cannot_be_named_after_a_side_file() {
-    let tmp = tempdir().unwrap();
-    let mut disk = disk(&tmp);
-    disk.app.mbox_create_by_name(&disk.session, "x").unwrap();
-
-    for name in ["x.lock", "x.msf", "x.lock/y", "y/x.msf"] {
-        let created = disk.app.mbox_create_by_name(&disk.session, name);
-        assert!(
-            matches!(created, Err(MboxClientError::InvalidName(_))),
-            "{name}"
-        );
-        let appended =
-            disk.app
-                .mbox_entry_append_by_name(&disk.session, name, vec![item("x")], now());
-        assert!(
-            matches!(appended, Err(MboxClientError::InvalidName(_))),
-            "{name}"
-        );
-    }
-
-    fs::create_dir(tmp.path().join("mail/dir.lock")).unwrap();
-    fs::write(tmp.path().join("mail/dir.lock/hidden"), b"").unwrap();
-    let names: Vec<String> = disk
-        .app
-        .mbox_list_readable(&disk.session)
-        .unwrap()
-        .into_iter()
-        .map(|m| m.name.to_string())
-        .collect();
-    assert_eq!(names, ["x"]);
-}
-
-#[test]
-fn a_rewrite_leaves_no_temp_file_beside_the_mbox() {
-    let tmp = tempdir().unwrap();
-    let mut disk = disk(&tmp);
-    disk.session.temp_dir = None;
-    disk.app.mbox_create_by_name(&disk.session, "box").unwrap();
-    let appended = disk
-        .app
-        .mbox_entry_append_by_name(&disk.session, "box", vec![item("one"), item("two")], now())
-        .unwrap();
-
-    let edits = BTreeMap::from([(appended[0].id.clone(), MboxEntryUpdateEdit::Remove)]);
-    let out = disk
-        .app
-        .mbox_entry_update_by_name(&disk.session, "box", edits, None, now())
-        .unwrap();
-    assert_eq!(out.removed, 1);
-
-    let left: Vec<String> = fs::read_dir(tmp.path().join("mail"))
-        .unwrap()
-        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-        .collect();
-    assert_eq!(left, ["box"]);
 }
 
 #[test]
@@ -485,16 +346,18 @@ fn busy_dotlock_blocks_writers() {
 #[cfg(unix)]
 #[test]
 fn a_dangling_dotlock_link_ends_at_the_timeout() {
+    use std::{os::unix::fs::symlink, sync::mpsc, thread};
+
     let tmp = tempdir().unwrap();
     let mut disk = disk(&tmp);
     disk.session.lock.timeout_secs = Some(0);
     fs::write(tmp.path().join("spool"), b"").unwrap();
     let nowhere = tmp.path().join("nowhere");
-    std::os::unix::fs::symlink(&nowhere, tmp.path().join("spool.lock")).unwrap();
+    symlink(&nowhere, tmp.path().join("spool.lock")).unwrap();
 
-    let (done, wait) = std::sync::mpsc::channel();
+    let (done, wait) = mpsc::channel();
 
-    std::thread::spawn(move || {
+    thread::spawn(move || {
         let appended =
             disk.app
                 .mbox_entry_append_by_name(&disk.session, "INBOX", vec![item("x")], now());
@@ -516,7 +379,7 @@ fn a_dangling_dotlock_link_ends_at_the_timeout() {
 #[cfg(unix)]
 #[test]
 fn busy_fcntl_lock_blocks_writers() {
-    use std::os::fd::AsRawFd;
+    use std::{mem, os::fd::AsRawFd};
 
     let tmp = tempdir().unwrap();
     let mut disk = disk(&tmp);
@@ -534,7 +397,7 @@ fn busy_fcntl_lock_blocks_writers() {
         .write(true)
         .open(tmp.path().join("spool"))
         .unwrap();
-    let mut flock: libc::flock = unsafe { std::mem::zeroed() };
+    let mut flock: libc::flock = unsafe { mem::zeroed() };
     flock.l_type = libc::F_WRLCK as _;
     flock.l_whence = libc::SEEK_SET as _;
     let ret = unsafe { libc::fcntl(holder.as_raw_fd(), libc::F_SETLK, &mut flock) };
@@ -596,7 +459,7 @@ fn unwritable_spool_directory_names_the_option() {
 #[cfg(unix)]
 #[test]
 fn concurrent_delivery_is_never_lost() {
-    use std::{os::fd::AsRawFd, thread};
+    use std::{mem, os::fd::AsRawFd, thread};
 
     let tmp = tempdir().unwrap();
     let mut disk = disk(&tmp);
@@ -629,7 +492,7 @@ fn concurrent_delivery_is_never_lost() {
                     thread::sleep(Duration::from_millis(1));
                 }
                 let mut file = OpenOptions::new().append(true).open(&spool).unwrap();
-                let mut flock: libc::flock = unsafe { std::mem::zeroed() };
+                let mut flock: libc::flock = unsafe { mem::zeroed() };
                 flock.l_type = libc::F_WRLCK as _;
                 flock.l_whence = libc::SEEK_SET as _;
                 assert_eq!(

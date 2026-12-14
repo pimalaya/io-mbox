@@ -33,7 +33,7 @@ nix develop --command cargo test --release --test corpus -- --ignored
 
 Private mailboxes can join the run through `IO_MBOX_CORPUS_DIR`, a colon-separated list of directories holding `.mbox` files. They are copied before use and never written.
 
-The interoperability test needs formail and GNU mailutils:
+The interoperability tests need procmail (formail, lockfile) and GNU mailutils:
 
 ```sh
 nix shell nixpkgs#procmail nixpkgs#mailutils -c nix develop --command cargo test --test interop -- --ignored

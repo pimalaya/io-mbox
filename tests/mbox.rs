@@ -1,7 +1,7 @@
 //! # Mailboxes
 //!
-//! Creating, deleting, listing and renaming whole mailboxes on the
-//! scripted host.
+//! Creating, deleting, listing and renaming whole mailboxes, driven by
+//! hand.
 
 extern crate alloc;
 
@@ -118,7 +118,7 @@ mod delete {
 mod list {
     use alloc::{collections::BTreeMap, string::ToString, vec::Vec};
 
-    use io_fs::{dir::FsDirEntry, path::FsKind};
+    use io_fs::{FsError, dir::FsDirEntry, path::FsKind};
 
     use io_mbox::{mbox::list::*, path::MboxFsPath, store::MboxStore};
 
@@ -246,7 +246,7 @@ mod list {
             (Ask::Canonicalize("".into()), Reply::not_found()),
             (
                 Ask::DirRead("".into()),
-                Reply::Fail(io_fs::FsError::PermissionDenied),
+                Reply::Fail(FsError::PermissionDenied),
             ),
         ];
         let result = script(mbox_list(IO, &store), &steps);
