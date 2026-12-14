@@ -92,13 +92,23 @@ dependencies = [
 [[package]]
 name = "io-free"
 version = "0.1.0"
-source = "git+https://github.com/pimalaya/io-free?branch=master#15e338afe70df6271f0eeb95139e24cfd3bb385b"
+source = "git+https://github.com/pimalaya/io-free?branch=master#7a2e402a7fb061aa4d5c6fe41de114f6428fc1e4"
+
+[[package]]
+name = "io-fs"
+version = "0.1.0"
+source = "git+https://github.com/pimalaya/io-fs?branch=master#62e073f6cd772ee7f61fb09828a9cfd43d451e22"
+dependencies = [
+ "io-free",
+]
 
 [[package]]
 name = "io-mbox"
 version = "0.2.0"
 dependencies = [
  "io-free",
+ "io-fs",
+ "io-time",
  "log",
  "memchr",
  "sha2",
@@ -110,6 +120,14 @@ version = "0.0.0"
 dependencies = [
  "io-mbox",
  "libfuzzer-sys",
+]
+
+[[package]]
+name = "io-time"
+version = "0.1.0"
+source = "git+https://github.com/pimalaya/io-time?branch=master#045b8b518a28460378c9ba5a4c367f5d9a4b0678"
+dependencies = [
+ "io-free",
 ]
 
 [[package]]

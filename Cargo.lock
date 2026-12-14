@@ -249,14 +249,23 @@ dependencies = [
 [[package]]
 name = "io-free"
 version = "0.1.0"
-source = "git+https://github.com/pimalaya/io-free?branch=master#15e338afe70df6271f0eeb95139e24cfd3bb385b"
+source = "git+https://github.com/pimalaya/io-free?branch=master#7a2e402a7fb061aa4d5c6fe41de114f6428fc1e4"
 
 [[package]]
-name = "io-free-hosts"
+name = "io-fs"
 version = "0.1.0"
-source = "git+https://github.com/pimalaya/io-free-hosts?branch=master#244120c8b8e2e97c5fcf6dda0f41528c75470221"
+source = "git+https://github.com/pimalaya/io-fs?branch=master#62e073f6cd772ee7f61fb09828a9cfd43d451e22"
 dependencies = [
  "io-free",
+]
+
+[[package]]
+name = "io-fs-std"
+version = "0.1.0"
+source = "git+https://github.com/pimalaya/io-fs-std?branch=master#9cb244b9cbf02b97d14b1b481a9aac84edaf6f9a"
+dependencies = [
+ "io-free",
+ "io-fs",
  "log",
  "same-file",
 ]
@@ -267,7 +276,10 @@ version = "0.2.0"
 dependencies = [
  "env_logger",
  "io-free",
- "io-free-hosts",
+ "io-fs",
+ "io-fs-std",
+ "io-time",
+ "io-time-std",
  "libc",
  "log",
  "mail-parser",
@@ -275,6 +287,24 @@ dependencies = [
  "serde",
  "sha2",
  "tempfile",
+]
+
+[[package]]
+name = "io-time"
+version = "0.1.0"
+source = "git+https://github.com/pimalaya/io-time?branch=master#045b8b518a28460378c9ba5a4c367f5d9a4b0678"
+dependencies = [
+ "io-free",
+]
+
+[[package]]
+name = "io-time-std"
+version = "0.1.0"
+source = "git+https://github.com/pimalaya/io-time-std?branch=master#83b0f5272792102a68528cbb5976926a18d2428a"
+dependencies = [
+ "io-free",
+ "io-time",
+ "log",
 ]
 
 [[package]]
