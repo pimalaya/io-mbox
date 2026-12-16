@@ -141,10 +141,10 @@ impl MboxPimBackend {
         Ok(path)
     }
 
-    /// The file [`Self::resolve`] gives, for a message command: a missing
+    /// The file a mailbox argument names, for a message command: a missing
     /// file is `mailbox-not-found`; a directory or a file not opening on a
     /// `From_` line is refused; an unreadable file goes through.
-    async fn open<V: FsIo>(&self, io: Io<V>, mailbox: &str) -> Result<MboxFsPath> {
+    pub async fn open<V: FsIo>(&self, io: Io<V>, mailbox: &str) -> Result<MboxFsPath> {
         let path = self.resolve(io, mailbox).await?;
 
         match io.path_meta(path.as_str()).await {
