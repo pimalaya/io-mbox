@@ -22,6 +22,7 @@ client = []
 std = ["dep:io-fs-std", "dep:libc"]
 parser = ["dep:mail-parser"]
 serde = ["dep:serde", "mail-parser?/serde"]
+pim = ["client", "std", "dep:io-pim"]
 
 [[example]]
 name = "std_list_entries"
@@ -59,6 +60,7 @@ tempfile = "3.20"
 io-free = { version = "0.1", default-features = false }
 io-fs = { version = "0.1", default-features = false }
 io-fs-std = { version = "0.1", default-features = false, optional = true }
+io-pim = { version = "0.1", default-features = false, optional = true }
 io-time = { version = "0.1", default-features = false }
 log = { version = "0.4", default-features = false }
 mail-parser = { version = "0.11", default-features = false, optional = true }
@@ -73,8 +75,10 @@ libc = { version = "0.2", optional = true }
 libc = "0.2"
 
 [patch.crates-io]
-io-free = { git = "https://github.com/pimalaya/io-free", branch = "master" }
-io-fs = { git = "https://github.com/pimalaya/io-fs", branch = "master" }
-io-fs-std = { git = "https://github.com/pimalaya/io-fs-std", branch = "master" }
-io-time = { git = "https://github.com/pimalaya/io-time", branch = "master" }
-io-time-std = { git = "https://github.com/pimalaya/io-time-std", branch = "master" }
+io-free = { path = "../io-free" }
+io-fs = { path = "../io-fs" }
+io-fs-std = { path = "../io-fs-std" }
+io-pim = { path = "../io-pim" }
+io-process = { path = "../io-process" }
+io-time = { path = "../io-time" }
+io-time-std = { path = "../io-time-std" }

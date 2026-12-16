@@ -42,7 +42,7 @@ use alloc::{
 };
 
 use io_free::{io::Io, run_traits, vocab::Yields};
-use io_fs::{FsAsk, path::FsKind};
+use io_fs::{FsAsk, FsIo, path::FsKind};
 
 use crate::{
     client::error::MboxClientError,
@@ -122,7 +122,7 @@ impl MboxSession {
     }
 
     /// The options of an index sync.
-    fn index_sync_options(&self) -> MboxIndexSyncOptions {
+    pub(crate) fn index_sync_options(&self) -> MboxIndexSyncOptions {
         MboxIndexSyncOptions {
             scanner: self.scanner.clone(),
             chunk_size: self.chunk_size,
@@ -130,7 +130,7 @@ impl MboxSession {
     }
 
     /// The options of a message read.
-    fn entry_get_options(&self) -> MboxEntryGetOptions {
+    pub(crate) fn entry_get_options(&self) -> MboxEntryGetOptions {
         MboxEntryGetOptions {
             format: self.format,
             scanner: self.scanner.clone(),
@@ -274,27 +274,7 @@ run_traits! {
     /// One that cannot be read is kept, and the spool is unless it is a
     /// directory, which no read opens.
     fn mbox_list_readable(session: &MboxSession) -> Result<BTreeSet<Mbox>, MboxClientError> {
-        async move {
-            let mut readable = BTreeSet::new();
-
-            for mbox in mbox_list(io, &session.store).await? {
-                let path = mbox.path.as_str();
-
-                let opens = match session.store.inbox.as_ref() == Some(&mbox.path) {
-                    true => !io.path_meta(path).await.is_ok_and(|meta| meta.kind == FsKind::Dir),
-                    false => match io.file_read_range(path, 0, HEAD_LEN as usize).await {
-                        Ok(head) => MboxFromLine::opens_mbox(&head),
-                        Err(_) => true,
-                    },
-                };
-
-                if opens {
-                    readable.insert(mbox);
-                }
-            }
-
-            Ok(readable)
-        }
+        async move { mbox_list_readable(io, session).await }
     }
 
     /// Creates the empty mailbox `name`.
@@ -472,9 +452,42 @@ run_traits! {
     }
 }
 
+/// The mailboxes of the store of `session` a read opens, as
+/// [`MboxRun::mbox_list_readable`] lists them.
+pub(crate) async fn mbox_list_readable<V: FsIo>(
+    io: Io<V>,
+    session: &MboxSession,
+) -> Result<BTreeSet<Mbox>, MboxClientError> {
+    let mut readable = BTreeSet::new();
+
+    for mbox in mbox_list(io, &session.store).await? {
+        let path = mbox.path.as_str();
+
+        let opens = match session.store.inbox.as_ref() == Some(&mbox.path) {
+            true => !io
+                .path_meta(path)
+                .await
+                .is_ok_and(|meta| meta.kind == FsKind::Dir),
+            false => match io.file_read_range(path, 0, HEAD_LEN as usize).await {
+                Ok(head) => MboxFromLine::opens_mbox(&head),
+                Err(_) => true,
+            },
+        };
+
+        if opens {
+            readable.insert(mbox);
+        }
+    }
+
+    Ok(readable)
+}
+
 /// Gives back the output of a write, asking the host first to drop the
 /// locks it left when it failed.
-async fn abort_failed<V, T, E>(io: Io<V>, output: Result<T, E>) -> Result<T, MboxClientError>
+pub(crate) async fn abort_failed<V, T, E>(
+    io: Io<V>,
+    output: Result<T, E>,
+) -> Result<T, MboxClientError>
 where
     V: Yields<MboxLocksAbort>,
     MboxClientError: From<E>,

@@ -84,8 +84,9 @@
 //! The coroutines are always present and need no feature. `client` adds
 //! the commands, `std` the lock host over io-fs-std,
 //! `parser` pulls in mail-parser to expose
-//! [`entry::MboxFullEntry::parsed`], and `serde` derives serde for the
-//! index and its entries, so a caller can persist them.
+//! [`entry::MboxFullEntry::parsed`], `serde` derives serde for the
+//! index and its entries, so a caller can persist them, and `pim` binds
+//! io-pim's contract ([`pim::MboxPimBackend`]).
 
 #[macro_use]
 extern crate alloc;
@@ -105,6 +106,9 @@ pub mod index;
 pub mod lock;
 pub mod mbox;
 pub mod path;
+#[cfg(feature = "pim")]
+#[cfg_attr(docsrs, doc(cfg(feature = "pim")))]
+pub mod pim;
 pub mod range;
 pub mod scan;
 pub mod store;

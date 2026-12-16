@@ -1,0 +1,357 @@
+//! # PIM
+//!
+//! mbox as a backend of io-pim's contract: [`MboxPimBackend`] lists the
+//! mbox files of a store and the envelopes of one, and appends a message
+//! to one, over the filesystem, time and lock requests of the library, its
+//! index synced at each call, no session kept.
+
+use core::cmp::Reverse;
+
+use alloc::{
+    format,
+    string::{String, ToString},
+    vec,
+    vec::Vec,
+};
+
+use std::{
+    path::Path,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use io_free::io::Io;
+use io_fs::{FsAsk, FsError, FsIo, path::FsKind};
+use io_pim::{
+    error::{PimError, PimErrorCode, Result},
+    mail::{
+        envelope::{PimEnvelope, PimEnvelopeList, PimEnvelopes, pim_envelope},
+        flag::{PimFlag, PimFlagIana, pim_flags},
+        mailbox::{PimMailbox, PimMailboxList, PimMailboxRole, PimMailboxes},
+        message::PimMessageAdd,
+    },
+};
+
+use crate::{
+    client::{MboxClientIo, MboxSession, abort_failed, error::MboxClientError, mbox_list_readable},
+    entry::{
+        append::{MboxEntryAppendItem, MboxEntryAppendOptions, mbox_entry_append},
+        get::{MboxEntryGetError, mbox_entry_get},
+    },
+    flag::{MboxFlag, MboxFlags, MboxKeyword},
+    from_line::{HEAD_LEN, MboxFromLine},
+    index::{MboxIndex, sync::mbox_index_sync},
+    path::MboxFsPath,
+    store::INBOX,
+};
+
+/// The result of a command, its failure as the library gives it.
+type Read<T> = core::result::Result<T, MboxClientError>;
+
+/// The mbox backend: a store and the options of its operations, and
+/// whether a mailbox may be an absolute path, opened as is.
+pub struct MboxPimBackend {
+    /// The store and the options of its operations.
+    pub session: MboxSession,
+    /// Whether a mailbox may be an absolute path.
+    pub absolute: bool,
+}
+
+impl MboxPimBackend {
+    /// The file a mailbox argument names: an absolute path as is when
+    /// allowed, else a name of the store, `INBOX` the spool. A missing file
+    /// is `mailbox-not-found`; a directory or a file not opening on a
+    /// `From_` line is refused; an unreadable file goes through.
+    async fn open<V: FsIo>(&self, io: Io<V>, mailbox: &str) -> Result<MboxFsPath> {
+        let path = match Path::new(mailbox).is_absolute() {
+            true if !self.absolute => {
+                return Err(backend(format!(
+                    "Invalid mailbox `{mailbox}`: a tool takes a mailbox of `mbox.root` by name, \
+                    not a path"
+                )));
+            }
+            true => MboxFsPath::new(mailbox),
+            false => self.session.mbox_resolve(mailbox).map_err(backend)?,
+        };
+
+        if mailbox.eq_ignore_ascii_case(INBOX) {
+            match &self.session.store.inbox {
+                Some(spool) if is_dir(io, spool).await => {
+                    return Err(backend(format!(
+                        "Mbox spool `{spool}` is a directory: set `mbox.inbox` to the spool file"
+                    )));
+                }
+                None if io.path_meta(path.as_str()).await.is_err() => {
+                    return Err(PimError::new(
+                        PimErrorCode::MailboxNotFound,
+                        format!(
+                            "No `mbox.inbox` spool is set, so there is no `{mailbox}`: pass \
+                            another mailbox, or set `mbox.inbox`"
+                        ),
+                    ));
+                }
+                _ => {}
+            }
+        }
+
+        match io.path_meta(path.as_str()).await {
+            Ok(meta) if meta.kind == FsKind::Dir => Err(backend(format!(
+                "Cannot open `{mailbox}`: it is a directory holding mailboxes, not an mbox"
+            ))),
+            Err(FsError::NotFound) => Err(PimError::new(
+                PimErrorCode::MailboxNotFound,
+                format!("Mbox mailbox `{mailbox}` not found"),
+            )),
+            Err(_) => Ok(path),
+            Ok(_) => match io
+                .file_read_range(path.as_str(), 0, HEAD_LEN as usize)
+                .await
+            {
+                Ok(head) if !MboxFromLine::opens_mbox(&head) => Err(backend(format!(
+                    "Cannot open `{mailbox}`: {path} is not an mbox, it does not open on a \
+                    From_ line"
+                ))),
+                _ => Ok(path),
+            },
+        }
+    }
+
+    /// The index of the file at `path`, scanned whole.
+    async fn index<V: FsIo>(&self, io: Io<V>, path: &MboxFsPath) -> Read<MboxIndex> {
+        let opts = self.session.index_sync_options();
+        Ok(mbox_index_sync(io, path, None, &opts).await?.index)
+    }
+
+    /// The envelope of every message of the file at `path` in file order,
+    /// pseudo message aside, its flags from the index, and the ids of the
+    /// messages holding no header field.
+    async fn envelopes<V: FsIo>(
+        &self,
+        io: Io<V>,
+        path: &MboxFsPath,
+    ) -> Read<(Vec<PimEnvelope>, Vec<String>)> {
+        let index = self.index(io, path).await?;
+        let opts = self.session.entry_get_options();
+        let (mut envelopes, mut headerless) = (Vec::new(), Vec::new());
+
+        for entry in index.messages() {
+            let message = mbox_entry_get(io, path, entry, &opts).await?;
+            match pim_envelope(&message.contents) {
+                None => headerless.push(entry.id.clone()),
+                Some(envelope) => envelopes.push(PimEnvelope {
+                    id: entry.id.clone(),
+                    flags: pim_flags(entry.flags.iter().filter_map(flag)),
+                    ..envelope
+                }),
+            }
+        }
+
+        Ok((envelopes, headerless))
+    }
+}
+
+impl<V: FsIo> PimMailboxList<V> for MboxPimBackend {
+    /// Every mbox file a read opens, the spool as `INBOX` with the inbox
+    /// role; with `counts`, each file's index synced, one failing an item
+    /// error, the file listed without counts. A root that is no directory
+    /// fails the listing.
+    async fn mailbox_list(&mut self, io: Io<V>, counts: bool) -> Result<PimMailboxes> {
+        let session = &self.session;
+        let root = &session.store.root;
+        if !is_dir(io, root).await {
+            let text = format!("Mbox root `{root}` does not exist or is not a directory");
+            return Err(backend(text));
+        }
+
+        let listed = mbox_list_readable(io, session).await.map_err(failed)?;
+        let (mut mailboxes, mut errors) = (Vec::new(), Vec::new());
+
+        for mbox in listed {
+            let name = mbox.name.to_string();
+            let inbox = session.store.inbox.is_some() && name == INBOX;
+            let (total, unread) = match counts {
+                false => (None, None),
+                true => match self.index(io, &mbox.path).await.map_err(failed) {
+                    Ok(index) => {
+                        let unread = index
+                            .messages()
+                            .filter(|entry| !entry.flags.contains(&MboxFlag::Seen));
+                        let total = index.messages().count() as u64;
+                        (Some(total), Some(unread.count() as u64))
+                    }
+                    Err(err) => {
+                        let text = "Cannot count the messages of the mailbox";
+                        let mut item = PimError::new(PimErrorCode::MailboxUnreadable, text);
+                        item.sources = vec![err.text];
+                        item.sources.extend(err.sources);
+                        errors.push((Some(name.clone()), item));
+                        (None, None)
+                    }
+                },
+            };
+
+            mailboxes.push(PimMailbox {
+                id: name.clone(),
+                name,
+                role: inbox.then_some(PimMailboxRole::Inbox),
+                total,
+                unread,
+            });
+        }
+
+        Ok(PimMailboxes { mailboxes, errors })
+    }
+}
+
+impl<V: FsIo> PimEnvelopeList<V> for MboxPimBackend {
+    /// Every message read, sorted by `Date:` most recent first (undated
+    /// last, ties in file order), paged in memory, the total counting every
+    /// message. A message holding no header field is an item error of the
+    /// first page. A read finding the index stale, another program having
+    /// rewritten the file meanwhile, starts over once. Every envelope tells
+    /// whether its message holds an attachment.
+    async fn envelope_list(
+        &mut self,
+        io: Io<V>,
+        mailbox: &str,
+        page: u32,
+        size: Option<u32>,
+        _attachment: bool,
+    ) -> Result<PimEnvelopes> {
+        let path = self.open(io, mailbox).await?;
+        let read = match self.envelopes(io, &path).await {
+            Err(MboxClientError::EntryGet(MboxEntryGetError::Stale(_))) => {
+                self.envelopes(io, &path).await
+            }
+            read => read,
+        };
+        let (mut envelopes, headerless) = read.map_err(failed)?;
+
+        envelopes.sort_by_key(|envelope| Reverse(envelope.date));
+        let total = Some((envelopes.len() + headerless.len()) as u64);
+        let count = envelopes.len() as u64;
+        let page = page.max(1);
+        let more = size.is_some_and(|size| u64::from(page) * u64::from(size) < count);
+
+        if let Some(size) = size {
+            let skip = (page - 1) as usize * size as usize;
+            let kept = envelopes.into_iter().skip(skip).take(size as usize);
+            envelopes = kept.collect();
+        }
+
+        let errors = headerless.into_iter().filter(|_| page <= 1).map(|id| {
+            let text = "Cannot parse the message: it holds no header field";
+            (
+                Some(id),
+                PimError::new(PimErrorCode::MessageUnreadable, text),
+            )
+        });
+
+        Ok(PimEnvelopes {
+            envelopes,
+            more,
+            total,
+            errors: errors.collect(),
+        })
+    }
+}
+
+impl<V: MboxClientIo> PimMessageAdd<V> for MboxPimBackend {
+    /// Appends the message to the file the mailbox names under lock, its
+    /// flags in its flag fields, a seen one marked old too as mutt does; a
+    /// keyword the file would not give back is refused. Its id the one the
+    /// synced index gives it.
+    async fn message_add(
+        &mut self,
+        io: Io<V>,
+        mailbox: &str,
+        message: &[u8],
+        flags: &[PimFlag],
+    ) -> Result<Option<String>> {
+        let path = self.open(io, mailbox).await?;
+        let flags = flags.iter().map(|flag| match flag.iana {
+            Some(PimFlagIana::Seen) => Ok(MboxFlag::Seen),
+            Some(PimFlagIana::Answered) => Ok(MboxFlag::Answered),
+            Some(PimFlagIana::Flagged) => Ok(MboxFlag::Flagged),
+            Some(PimFlagIana::Draft) => Ok(MboxFlag::Draft),
+            Some(PimFlagIana::Deleted) => Ok(MboxFlag::Deleted),
+            _ => MboxKeyword::new(flag.raw.clone()).map(MboxFlag::Keyword),
+        });
+        let mut flags: MboxFlags =
+            flags
+                .collect::<core::result::Result<_, _>>()
+                .map_err(|err| {
+                    let text = err.to_string();
+                    PimError::new(PimErrorCode::Backend, text)
+                })?;
+        if flags.contains(&MboxFlag::Seen) {
+            flags.insert(MboxFlag::Old);
+        }
+
+        let session = &self.session;
+        let item = MboxEntryAppendItem {
+            contents: message.to_vec(),
+            flags,
+            ..Default::default()
+        };
+        let opts = MboxEntryAppendOptions {
+            format: session.format,
+            lock: session.lock.clone(),
+            scanner: session.scanner.clone(),
+        };
+        let now = SystemTime::now().duration_since(UNIX_EPOCH);
+        let appended = mbox_entry_append(io, &path, &[item], &opts, now.unwrap_or_default()).await;
+        let appended = abort_failed(io, appended).await.map_err(failed)?;
+
+        let index = self.index(io, &path).await.map_err(failed)?;
+        let offset = appended.first().map(|entry| entry.offset);
+        let entry = index.entries.iter().find(|e| Some(e.offset) == offset);
+        let text = format!("Cannot find the message appended to {path}");
+        Ok(Some(entry.ok_or_else(|| backend(text))?.id.clone()))
+    }
+}
+
+/// The flag of an mbox flag, `None` for `O` (old), which no keyword names.
+fn flag(flag: &MboxFlag) -> Option<PimFlag> {
+    let iana = match flag {
+        MboxFlag::Seen => PimFlagIana::Seen,
+        MboxFlag::Answered => PimFlagIana::Answered,
+        MboxFlag::Flagged => PimFlagIana::Flagged,
+        MboxFlag::Draft => PimFlagIana::Draft,
+        MboxFlag::Deleted => PimFlagIana::Deleted,
+        MboxFlag::Keyword(keyword) => return Some(PimFlag::from_raw(keyword.as_str())),
+        MboxFlag::Old => return None,
+    };
+    Some(PimFlag::from_iana(iana))
+}
+
+/// Whether `path` is a directory, a link to one included.
+async fn is_dir<V: FsIo>(io: Io<V>, path: &MboxFsPath) -> bool {
+    let meta = io.path_meta(path.as_str()).await;
+    meta.is_ok_and(|meta| meta.kind == FsKind::Dir)
+}
+
+/// A command failure, under `backend`: a busy lock, a file replaced or
+/// changing behind it said worth a retry, a dotlock the user may not
+/// create naming the key that skips it, any other with its causes.
+fn failed(err: MboxClientError) -> PimError {
+    let text = if err.lock_busy().is_some() {
+        format!("{err}; retry once it is released")
+    } else if err.mbox_replaced().is_some() {
+        format!("{err}; retry")
+    } else if err.mbox_changing().is_some() {
+        err.to_string()
+    } else if let Some(path) = err.dotlock_denied() {
+        format!(
+            "Cannot create dotlock {path}: permission denied; set `mbox.lock.dotlock = false` \
+            to rely on fcntl locks alone"
+        )
+    } else {
+        return PimError::caused(PimErrorCode::Backend, &err);
+    };
+    PimError::new(PimErrorCode::Backend, text)
+}
+
+/// A failure the library gave no cause for, under `backend`.
+fn backend(err: impl ToString) -> PimError {
+    PimError::new(PimErrorCode::Backend, err)
+}
