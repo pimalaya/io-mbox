@@ -15,7 +15,7 @@ use alloc::{
 };
 
 use std::{
-    path::Path,
+    path::{Component, Path},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -26,10 +26,14 @@ use io_pim::{
     mail::{
         envelope::{PimEnvelope, PimEnvelopeList, PimEnvelopes, pim_envelope},
         flag::{PimFlag, PimFlagIana, pim_flags},
-        mailbox::{PimMailbox, PimMailboxList, PimMailboxRole, PimMailboxes},
+        mailbox::{
+            PimMailbox, PimMailboxCreate, PimMailboxDelete, PimMailboxList, PimMailboxRename,
+            PimMailboxRole, PimMailboxes, pim_mailbox_level,
+        },
         message::PimMessageAdd,
     },
 };
+use log::warn;
 
 use crate::{
     client::{MboxClientIo, MboxSession, abort_failed, error::MboxClientError, mbox_list_readable},
@@ -40,9 +44,17 @@ use crate::{
     flag::{MboxFlag, MboxFlags, MboxKeyword},
     from_line::{HEAD_LEN, MboxFromLine},
     index::{MboxIndex, sync::mbox_index_sync},
+    mbox::{
+        create::{MboxCreateError, mbox_create},
+        delete::mbox_delete,
+        rename::mbox_rename,
+    },
     path::MboxFsPath,
-    store::INBOX,
+    store::{INBOX, SBD},
 };
+
+/// The suffixes of the side files other tools keep beside an mbox.
+const SIDE_FILES: [&str; 3] = [".lock", ".lck", ".msf"];
 
 /// The result of a command, its failure as the library gives it.
 type Read<T> = core::result::Result<T, MboxClientError>;
@@ -58,10 +70,9 @@ pub struct MboxPimBackend {
 
 impl MboxPimBackend {
     /// The file a mailbox argument names: an absolute path as is when
-    /// allowed, else a name of the store, `INBOX` the spool. A missing file
-    /// is `mailbox-not-found`; a directory or a file not opening on a
-    /// `From_` line is refused; an unreadable file goes through.
-    async fn open<V: FsIo>(&self, io: Io<V>, mailbox: &str) -> Result<MboxFsPath> {
+    /// allowed, else a name of the store, `INBOX` the spool, refused when a
+    /// directory and `mailbox-not-found` when unset and no file answers.
+    async fn resolve<V: FsIo>(&self, io: Io<V>, mailbox: &str) -> Result<MboxFsPath> {
         let path = match Path::new(mailbox).is_absolute() {
             true if !self.absolute => {
                 return Err(backend(format!(
@@ -93,6 +104,15 @@ impl MboxPimBackend {
             }
         }
 
+        Ok(path)
+    }
+
+    /// The file [`Self::resolve`] gives, for a message command: a missing
+    /// file is `mailbox-not-found`; a directory or a file not opening on a
+    /// `From_` line is refused; an unreadable file goes through.
+    async fn open<V: FsIo>(&self, io: Io<V>, mailbox: &str) -> Result<MboxFsPath> {
+        let path = self.resolve(io, mailbox).await?;
+
         match io.path_meta(path.as_str()).await {
             Ok(meta) if meta.kind == FsKind::Dir => Err(backend(format!(
                 "Cannot open `{mailbox}`: it is a directory holding mailboxes, not an mbox"
@@ -113,6 +133,33 @@ impl MboxPimBackend {
                 _ => Ok(path),
             },
         }
+    }
+
+    /// Refuses to `verb` the mailbox `name` at `path` when it is the spool
+    /// `mbox.inbox` names, which the mail system delivers to.
+    async fn refuse_spool<V: FsIo>(
+        &self,
+        io: Io<V>,
+        path: &MboxFsPath,
+        verb: &str,
+        name: &str,
+    ) -> Result<()> {
+        let Some(spool) = &self.session.store.inbox else {
+            return Ok(());
+        };
+
+        let canonical = (
+            io.path_canonicalize(spool.as_str()).await,
+            io.path_canonicalize(path.as_str()).await,
+        );
+        if spool == path || matches!(canonical, (Ok(spool), Ok(path)) if spool == path) {
+            return Err(backend(format!(
+                "Cannot {verb} `{name}`: it is the spool `mbox.inbox` names, which the mail \
+                system delivers to"
+            )));
+        }
+
+        Ok(())
     }
 
     /// The index of the file at `path`, scanned whole.
@@ -199,6 +246,165 @@ impl<V: FsIo> PimMailboxList<V> for MboxPimBackend {
         }
 
         Ok(PimMailboxes { mailboxes, errors })
+    }
+}
+
+impl<V: FsIo> PimMailboxCreate<V> for MboxPimBackend {
+    /// Creates the empty mbox `name` at the top of the store or under
+    /// `parent`, with its parent directories: under an mbox file only on
+    /// the Thunderbird layout, which creates a missing parent. An existing
+    /// mbox is `mailbox-duplicate`.
+    async fn mailbox_create(
+        &mut self,
+        io: Io<V>,
+        name: &str,
+        parent: Option<&str>,
+    ) -> Result<(Option<String>, String)> {
+        pim_mailbox_level(name, '/')?;
+        let name = match parent {
+            Some(parent) => format!("{parent}/{name}"),
+            None => name.to_string(),
+        };
+        let thunderbird = self.session.store.thunderbird;
+        refuse_name(&name, thunderbird)?;
+
+        let levels = Vec::from_iter(name.split('/'));
+        for depth in 1..levels.len() {
+            let parent = levels[..depth].join("/");
+            let path = self.session.mbox_resolve(parent.as_str()).map_err(failed)?;
+            let meta = io.path_meta(path.as_str()).await;
+
+            if thunderbird && meta.is_err() {
+                let created = mbox_create(io, &path).await;
+                created.map_err(|err| failed(err.into()))?;
+            } else if !thunderbird && meta.is_ok_and(|meta| meta.kind == FsKind::File) {
+                return Err(backend(format!(
+                    "Cannot create mbox `{name}`: `{parent}` is an mbox file, which holds no \
+                    mailbox unless `mbox.thunderbird` is set"
+                )));
+            }
+        }
+
+        let path = self.session.mbox_resolve(name.as_str()).map_err(failed)?;
+        let err = match mbox_create(io, &path).await {
+            Ok(()) => return Ok((Some(name.clone()), name)),
+            Err(err) => MboxClientError::from(err),
+        };
+
+        let meta = io.path_meta(path.as_str()).await;
+        let file = meta.is_ok_and(|meta| meta.kind == FsKind::File);
+        if file && let MboxClientError::MboxCreate(MboxCreateError::AlreadyExists(_)) = err {
+            let text = format!("Cannot create mailbox `{name}`: it exists already");
+            return Err(PimError::wrapped(
+                PimErrorCode::MailboxDuplicate,
+                text,
+                &err,
+            ));
+        }
+
+        Err(failed(err))
+    }
+}
+
+impl<V: FsIo> PimMailboxRename<V> for MboxPimBackend {
+    /// Renames the last level of the mbox to `name`, its Thunderbird `.sbd`
+    /// following so its children keep their parent; the spool, a directory
+    /// and an existing target are refused.
+    async fn mailbox_rename(
+        &mut self,
+        io: Io<V>,
+        mailbox: &str,
+        name: &str,
+    ) -> Result<(Option<String>, String)> {
+        pim_mailbox_level(name, '/')?;
+        let to = match mailbox.rsplit_once('/') {
+            Some((parent, _)) => format!("{parent}/{name}"),
+            None => name.to_string(),
+        };
+        let thunderbird = self.session.store.thunderbird;
+        refuse_name(mailbox, thunderbird)?;
+        refuse_name(&to, thunderbird)?;
+
+        let from_path = self.resolve(io, mailbox).await?;
+        let to_path = self.session.mbox_resolve(to.as_str()).map_err(failed)?;
+        self.refuse_spool(io, &from_path, "rename", mailbox).await?;
+        self.refuse_spool(io, &to_path, "rename a mailbox to", &to)
+            .await?;
+        if is_dir(io, &from_path).await {
+            return Err(backend(format!(
+                "Cannot rename `{mailbox}`: it is a directory holding mailboxes, not an mbox"
+            )));
+        }
+
+        let (from_sbd, to_sbd) = (from_path.with_suffix(SBD), to_path.with_suffix(SBD));
+        let subtree = thunderbird && is_dir(io, &from_sbd).await;
+        if subtree && io.path_meta(to_sbd.as_str()).await.is_ok() {
+            return Err(backend(format!(
+                "Cannot rename mbox `{mailbox}` to `{to}`: {to_sbd} already exists"
+            )));
+        }
+
+        let renamed = mbox_rename(io, &from_path, &to_path).await;
+        renamed.map_err(|err| failed(err.into()))?;
+
+        if subtree && let Err(err) = io.path_rename(from_sbd.as_str(), to_sbd.as_str()).await {
+            if let Err(back) = mbox_rename(io, &to_path, &from_path).await {
+                let back = MboxClientError::from(back);
+                let text = "Cannot move the renamed mbox back";
+                return Err(PimError::wrapped(PimErrorCode::Backend, text, &back));
+            }
+            let text = format!("Cannot rename {from_sbd} to {to_sbd}");
+            return Err(PimError::wrapped(PimErrorCode::Backend, text, &err));
+        }
+
+        Ok((Some(to.clone()), to))
+    }
+}
+
+impl<V: MboxClientIo> PimMailboxDelete<V> for MboxPimBackend {
+    /// Deletes the mbox and its messages under lock, so no delivery lands
+    /// meanwhile; the spool and a directory are refused, and on the
+    /// Thunderbird layout one holding others, naming them, its emptied
+    /// `.sbd` removed.
+    async fn mailbox_delete(&mut self, io: Io<V>, mailbox: &str) -> Result<String> {
+        let thunderbird = self.session.store.thunderbird;
+        refuse_name(mailbox, thunderbird)?;
+        let path = self.resolve(io, mailbox).await?;
+        self.refuse_spool(io, &path, "delete", mailbox).await?;
+        if is_dir(io, &path).await {
+            return Err(backend(format!(
+                "Cannot delete `{mailbox}`: it is a directory holding mailboxes, not an mbox"
+            )));
+        }
+
+        if thunderbird {
+            let prefix = format!("{mailbox}/");
+            let listed = mbox_list_readable(io, &self.session)
+                .await
+                .map_err(failed)?;
+            let names = listed.into_iter().map(|mbox| mbox.name.to_string());
+            let children = Vec::from_iter(names.filter(|child| child.starts_with(&prefix)));
+            if !children.is_empty() {
+                return Err(backend(format!(
+                    "Cannot delete mbox `{mailbox}`: it holds `{}`; delete them first",
+                    children.join("`, `")
+                )));
+            }
+        }
+
+        let now = SystemTime::now().duration_since(UNIX_EPOCH);
+        let deleted = mbox_delete(io, &path, &self.session.lock, now.unwrap_or_default()).await;
+        abort_failed(io, deleted).await.map_err(failed)?;
+
+        let sbd = path.with_suffix(SBD);
+        if thunderbird
+            && let Err(err) = io.dir_remove(sbd.as_str(), false).await
+            && !matches!(err, FsError::NotFound)
+        {
+            warn!("cannot remove {sbd}, left in place: {err}");
+        }
+
+        Ok(mailbox.to_string())
     }
 }
 
@@ -322,6 +528,41 @@ fn flag(flag: &MboxFlag) -> Option<PimFlag> {
         MboxFlag::Old => return None,
     };
     Some(PimFlag::from_iana(iana))
+}
+
+/// Refuses an mbox name empty, absolute or holding `..`, or one holding a
+/// level no listing shows: a hidden or side file, or on the Thunderbird
+/// layout a folder of children.
+fn refuse_name(name: &str, thunderbird: bool) -> Result<()> {
+    let path = Path::new(name);
+    if name.is_empty() {
+        return Err(backend("Mbox name must not be empty"));
+    }
+
+    if path.is_absolute() || path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(backend(format!(
+            "Invalid mbox name `{name}`: it must be relative and must not contain `..`"
+        )));
+    }
+
+    for level in name.split('/') {
+        if thunderbird && level.ends_with(SBD) {
+            return Err(backend(format!(
+                "Invalid mbox name `{name}`: `{level}` ends in `{SBD}`, the folder suffix of the \
+                Thunderbird layout, which holds the children of a mailbox"
+            )));
+        }
+
+        let side = SIDE_FILES.iter().any(|suffix| level.ends_with(suffix));
+        if level.starts_with('.') || side {
+            return Err(backend(format!(
+                "Invalid mbox name `{name}`: `{level}` names a hidden file or the side file of \
+                another tool, which no listing shows"
+            )));
+        }
+    }
+
+    Ok(())
 }
 
 /// Whether `path` is a directory, a link to one included.
