@@ -2,12 +2,14 @@
 //!
 //! mbox as a backend of io-pim's contract: [`MboxPimBackend`] lists the
 //! mbox files of a store and the envelopes of one, appends a message to
-//! one and writes the flags of its messages, over the filesystem, time and
-//! lock requests of the library, its index synced at each call, no session
-//! kept.
+//! one, copies, moves and removes its messages and writes their flags,
+//! over the filesystem, time and lock requests of the library, its index
+//! synced at each call, no session kept. A store marks no trash.
+
+use core::time::Duration;
 
 use alloc::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     format,
     string::{String, ToString},
     vec::Vec,
@@ -30,7 +32,10 @@ use io_pim::{
             PimMailboxRole, PimMailboxes, pim_mailbox_duplicate, pim_mailbox_holds,
             pim_mailbox_level,
         },
-        message::{PimMessageAdd, pim_message_missing},
+        message::{
+            PimDeletion, PimMessageAdd, PimMessageCopy, PimMessageMove, PimMessageTrash,
+            PimMessagesDeleted, PimMessagesDone, pim_message_missing,
+        },
     },
 };
 use log::warn;
@@ -38,8 +43,11 @@ use log::warn;
 use crate::{
     client::{MboxClientIo, MboxSession, abort_failed, error::MboxClientError, mbox_list_readable},
     entry::{
+        MboxEntry,
         append::{MboxEntryAppendItem, MboxEntryAppendOptions, mbox_entry_append},
+        copy::{MboxEntryCopyOptions, mbox_entry_copy},
         get::{MboxEntryGetError, mbox_entry_get},
+        r#move::{MboxEntryMoveOptions, mbox_entry_move},
         update::{
             MboxEntryUpdateEdit, MboxEntryUpdateError, MboxEntryUpdateOptions, mbox_entry_update,
         },
@@ -61,6 +69,13 @@ const SIDE_FILES: [&str; 3] = [".lock", ".lck", ".msf"];
 
 /// The result of a command, its failure as the library gives it.
 type Read<T> = core::result::Result<T, MboxClientError>;
+
+/// The error of each message a write leaves out, by id.
+type Errors = Vec<(Option<String>, PimError)>;
+
+/// The edits a rewrite makes, by entry id, and the error of each id it
+/// leaves out.
+type Plan = (BTreeMap<String, MboxEntryUpdateEdit>, Errors);
 
 /// The mbox backend: a store and the options of its operations, and
 /// whether a mailbox may be an absolute path, opened as is.
@@ -151,11 +166,7 @@ impl MboxPimBackend {
             return Ok(());
         };
 
-        let canonical = (
-            io.path_canonicalize(spool.as_str()).await,
-            io.path_canonicalize(path.as_str()).await,
-        );
-        if spool == path || matches!(canonical, (Ok(spool), Ok(path)) if spool == path) {
+        if same(io, spool, path).await {
             return Err(backend(format!(
                 "Cannot {verb} `{name}`: it is the spool `mbox.inbox` names, which the mail \
                 system delivers to"
@@ -212,6 +223,66 @@ impl MboxPimBackend {
     async fn index<V: FsIo>(&self, io: Io<V>, path: &MboxFsPath) -> Read<MboxIndex> {
         let opts = self.session.index_sync_options();
         Ok(mbox_index_sync(io, path, None, &opts).await?.index)
+    }
+
+    /// The ids the synced index of the file at `path` gives the messages
+    /// `appended` to it.
+    async fn appended<V: FsIo>(
+        &self,
+        io: Io<V>,
+        path: &MboxFsPath,
+        appended: &[MboxEntry],
+    ) -> Result<Vec<String>> {
+        let index = self.index(io, path).await.map_err(failed)?;
+        let id = |appended: &MboxEntry| {
+            let entry = index.entries.iter().find(|e| e.offset == appended.offset);
+            let text = format!("Cannot find the message appended to {path}");
+            entry
+                .map(|entry| entry.id.clone())
+                .ok_or_else(|| backend(text))
+        };
+        appended.iter().map(id).collect()
+    }
+
+    /// Applies the edits `plan` makes of the index of the file at `path` in
+    /// one rewrite under lock, none when it makes none: how many it edited,
+    /// and the error of each id it left out. A rewrite finding the index
+    /// stale starts over once, the file scanned under the lock.
+    async fn update<V: MboxClientIo>(
+        &self,
+        io: Io<V>,
+        path: &MboxFsPath,
+        plan: impl Fn(&MboxIndex) -> Plan,
+    ) -> Result<(usize, Errors)> {
+        let (temp_dir, temp_fallback_dir) = self.session.temp_dirs();
+        let opts = MboxEntryUpdateOptions {
+            lock: self.session.lock.clone(),
+            scanner: self.session.scanner.clone(),
+            chunk_size: self.session.chunk_size,
+            temp_dir,
+            temp_fallback_dir,
+        };
+
+        for rescan in [false, true] {
+            let index = self.index(io, path).await.map_err(failed)?;
+            let (edits, errors) = plan(&index);
+            let count = edits.len();
+            if count == 0 {
+                return Ok((count, errors));
+            }
+
+            let index = (!rescan).then_some(index);
+            let updated = mbox_entry_update(io, path, &edits, index, &opts, now()).await;
+            match abort_failed(io, updated).await {
+                Err(MboxClientError::EntryUpdate(MboxEntryUpdateError::Stale(_))) if !rescan => {}
+                updated => {
+                    updated.map_err(failed)?;
+                    return Ok((count, errors));
+                }
+            }
+        }
+
+        Err(backend("The mbox rewrite found its index stale twice"))
     }
 
     /// The envelope of every message of the file at `path` in file order,
@@ -394,8 +465,7 @@ impl<V: MboxClientIo> PimMailboxDelete<V> for MboxPimBackend {
             }
         }
 
-        let now = SystemTime::now().duration_since(UNIX_EPOCH);
-        let deleted = mbox_delete(io, &path, &self.session.lock, now.unwrap_or_default()).await;
+        let deleted = mbox_delete(io, &path, &self.session.lock, now()).await;
         abort_failed(io, deleted).await.map_err(failed)?;
 
         let sbd = path.with_suffix(SBD);
@@ -481,15 +551,118 @@ impl<V: MboxClientIo> PimMessageAdd<V> for MboxPimBackend {
             lock: session.lock.clone(),
             scanner: session.scanner.clone(),
         };
-        let now = SystemTime::now().duration_since(UNIX_EPOCH);
-        let appended = mbox_entry_append(io, &path, &[item], &opts, now.unwrap_or_default()).await;
+        let appended = mbox_entry_append(io, &path, &[item], &opts, now()).await;
         let appended = abort_failed(io, appended).await.map_err(failed)?;
 
-        let index = self.index(io, &path).await.map_err(failed)?;
-        let offset = appended.first().map(|entry| entry.offset);
-        let entry = index.entries.iter().find(|e| Some(e.offset) == offset);
+        let ids = self.appended(io, &path, &appended).await?;
         let text = format!("Cannot find the message appended to {path}");
-        Ok(Some(entry.ok_or_else(|| backend(text))?.id.clone()))
+        Ok(Some(ids.into_iter().next().ok_or_else(|| backend(text))?))
+    }
+}
+
+impl<V: MboxClientIo> PimMessageCopy<V> for MboxPimBackend {
+    /// Appends the messages of `ids` the file `from` names holds, each once,
+    /// to the file `to` names under lock, none when it holds none of them.
+    async fn message_copy(
+        &mut self,
+        io: Io<V>,
+        from: &str,
+        to: &str,
+        ids: &[&str],
+    ) -> Result<PimMessagesDone> {
+        let source = self.open(io, from).await?;
+        let target = self.open(io, to).await?;
+        let index = self.index(io, &source).await.map_err(failed)?;
+        let (entries, errors) = found(&index, ids);
+        if entries.is_empty() {
+            return Ok(PimMessagesDone { count: 0, errors });
+        }
+
+        let opts = MboxEntryCopyOptions {
+            format: self.session.format,
+            lock: self.session.lock.clone(),
+            scanner: self.session.scanner.clone(),
+            chunk_size: self.session.chunk_size,
+        };
+        let copied = mbox_entry_copy(io, &source, &target, &entries, &opts, now()).await;
+        let copied = abort_failed(io, copied).await.map_err(failed)?;
+        let count = self.appended(io, &target, &copied).await?.len();
+        Ok(PimMessagesDone { count, errors })
+    }
+}
+
+impl<V: MboxClientIo> PimMessageMove<V> for MboxPimBackend {
+    /// Appends the messages of `ids` the file `from` names holds, each once,
+    /// to the file `to` names, then removes them from `from`, under lock;
+    /// none when it holds none of them, nothing written when both name one
+    /// file, however spelled.
+    async fn message_move(
+        &mut self,
+        io: Io<V>,
+        from: &str,
+        to: &str,
+        ids: &[&str],
+    ) -> Result<PimMessagesDone> {
+        let source = self.open(io, from).await?;
+        let target = self.open(io, to).await?;
+        let index = self.index(io, &source).await.map_err(failed)?;
+        let (entries, errors) = found(&index, ids);
+        if entries.is_empty() || same(io, &source, &target).await {
+            let count = entries.len();
+            return Ok(PimMessagesDone { count, errors });
+        }
+
+        let (temp_dir, temp_fallback_dir) = self.session.temp_dirs();
+        let opts = MboxEntryMoveOptions {
+            format: self.session.format,
+            lock: self.session.lock.clone(),
+            scanner: self.session.scanner.clone(),
+            chunk_size: self.session.chunk_size,
+            temp_dir,
+            temp_fallback_dir,
+        };
+        let index = Some(index);
+        let moved = mbox_entry_move(io, &source, &target, &entries, index, &opts, now()).await;
+        let moved = abort_failed(io, moved).await.map_err(failed)?;
+        let count = self.appended(io, &target, &moved.entries).await?.len();
+        Ok(PimMessagesDone { count, errors })
+    }
+}
+
+impl<V: MboxClientIo> PimMessageTrash<V> for MboxPimBackend {
+    /// None: a store marks no trash.
+    async fn mailbox_trash(&mut self, _io: Io<V>) -> Result<Option<String>> {
+        Ok(None)
+    }
+
+    /// The name as is.
+    async fn mailbox_resolve(&mut self, _io: Io<V>, mailbox: &str) -> Result<String> {
+        Ok(mailbox.to_string())
+    }
+
+    /// Removes the messages of `ids` the file the mailbox names holds, in
+    /// one rewrite under lock, none when it holds none of them.
+    async fn message_expunge(
+        &mut self,
+        io: Io<V>,
+        mailbox: &str,
+        ids: &[&str],
+    ) -> Result<PimMessagesDeleted> {
+        let path = self.open(io, mailbox).await?;
+        let plan = |index: &MboxIndex| -> Plan {
+            let (entries, errors) = found(index, ids);
+            let edits = entries
+                .into_iter()
+                .map(|entry| (entry.id, MboxEntryUpdateEdit::Remove));
+            (edits.collect(), errors)
+        };
+        let (count, errors) = self.update(io, &path, plan).await?;
+
+        Ok(PimMessagesDeleted {
+            deletion: PimDeletion::Removed,
+            count,
+            errors,
+        })
     }
 }
 
@@ -510,17 +683,7 @@ impl<V: MboxClientIo> PimFlagWrite<V> for MboxPimBackend {
     ) -> Result<PimFlagged> {
         let path = self.open(io, mailbox).await?;
         let flags = mbox_flags(flags)?;
-        let (temp_dir, temp_fallback_dir) = self.session.temp_dirs();
-        let opts = MboxEntryUpdateOptions {
-            lock: self.session.lock.clone(),
-            scanner: self.session.scanner.clone(),
-            chunk_size: self.session.chunk_size,
-            temp_dir,
-            temp_fallback_dir,
-        };
-
-        for rescan in [false, true] {
-            let index = self.index(io, &path).await.map_err(failed)?;
+        let plan = |index: &MboxIndex| {
             let (mut edits, mut errors) = (BTreeMap::new(), Vec::new());
 
             for id in ids {
@@ -545,26 +708,11 @@ impl<V: MboxClientIo> PimFlagWrite<V> for MboxPimBackend {
                 edits.insert(entry.id.clone(), MboxEntryUpdateEdit::Flags(next));
             }
 
-            let count = edits.len();
-            if count == 0 {
-                return Ok(PimFlagged { count, errors });
-            }
+            (edits, errors)
+        };
 
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default();
-            let index = (!rescan).then_some(index);
-            let updated = mbox_entry_update(io, &path, &edits, index, &opts, now).await;
-            match abort_failed(io, updated).await {
-                Err(MboxClientError::EntryUpdate(MboxEntryUpdateError::Stale(_))) if !rescan => {}
-                updated => {
-                    updated.map_err(failed)?;
-                    return Ok(PimFlagged { count, errors });
-                }
-            }
-        }
-
-        Err(backend("The mbox rewrite found its index stale twice"))
+        let (count, errors) = self.update(io, &path, plan).await?;
+        Ok(PimFlagged { count, errors })
     }
 }
 
@@ -633,35 +781,74 @@ fn refuse_name(name: &str, thunderbird: bool) -> Result<()> {
     Ok(())
 }
 
+/// The entries of `index` among `ids`, each once in the order given, and
+/// the error of each id it does not hold.
+fn found(index: &MboxIndex, ids: &[&str]) -> (Vec<MboxEntry>, Errors) {
+    let (mut seen, mut entries, mut errors) = (BTreeSet::new(), Vec::new(), Vec::new());
+
+    for id in ids {
+        match index.get(id).filter(|entry| !entry.pseudo) {
+            Some(entry) if seen.insert(entry.id.as_str()) => entries.push(entry.clone()),
+            Some(_) => {}
+            None => errors.push(pim_message_missing(id)),
+        }
+    }
+
+    (entries, errors)
+}
+
+/// Whether `a` and `b` name one file, however spelled (a name, an absolute
+/// path, a link).
+async fn same<V: FsIo>(io: Io<V>, a: &MboxFsPath, b: &MboxFsPath) -> bool {
+    if a == b {
+        return true;
+    }
+
+    let canonical = (
+        io.path_canonicalize(a.as_str()).await,
+        io.path_canonicalize(b.as_str()).await,
+    );
+    matches!(canonical, (Ok(a), Ok(b)) if a == b)
+}
+
+/// The wall clock, the time since the Unix epoch.
+fn now() -> Duration {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+    now.unwrap_or_default()
+}
+
 /// Whether `path` is a directory, a link to one included.
 async fn is_dir<V: FsIo>(io: Io<V>, path: &MboxFsPath) -> bool {
     let meta = io.path_meta(path.as_str()).await;
     meta.is_ok_and(|meta| meta.kind == FsKind::Dir)
 }
 
-/// A command failure: a lock another process holds under `busy`, said
-/// worth a retry; under `backend` a file replaced or changing behind it
-/// said worth a retry, a dotlock the user may not create naming the key
-/// that skips it, any other with its causes.
+/// A command failure: under `busy` a lock another process holds, said
+/// worth a retry, a file replaced behind it, said worth a retry, or
+/// changing on every pass; under `backend` a dotlock the user may not
+/// create, naming the key that skips it, any other with its causes.
 fn failed(err: MboxClientError) -> PimError {
+    let busy = |text| PimError::new(PimErrorCode::Busy, text);
     if err.lock_busy().is_some() {
-        let text = format!("{err}; retry once it is released");
-        return PimError::new(PimErrorCode::Busy, text);
+        return busy(format!("{err}; retry once it is released"));
     }
 
-    let text = if err.mbox_replaced().is_some() {
-        format!("{err}; retry")
-    } else if err.mbox_changing().is_some() {
-        err.to_string()
-    } else if let Some(path) = err.dotlock_denied() {
-        format!(
+    if err.mbox_replaced().is_some() {
+        return busy(format!("{err}; retry"));
+    }
+
+    if err.mbox_changing().is_some() {
+        return busy(err.to_string());
+    }
+
+    if let Some(path) = err.dotlock_denied() {
+        return backend(format!(
             "Cannot create dotlock {path}: permission denied; set `mbox.lock.dotlock = false` \
             to rely on fcntl locks alone"
-        )
-    } else {
-        return PimError::caused(PimErrorCode::Backend, &err);
-    };
-    PimError::new(PimErrorCode::Backend, text)
+        ));
+    }
+
+    PimError::caused(PimErrorCode::Backend, &err)
 }
 
 /// A failure the library gave no cause for, under `backend`.
