@@ -1,7 +1,8 @@
 //! # PIM
 //!
 //! mbox as a backend of io-pim's contract: [`MboxPimBackend`] lists the
-//! mbox files of a store and the envelopes of one, reads a message and
+//! mbox files of a store and the envelopes of one, searches them, reads a
+//! message and
 //! appends one to a file, copies, moves and removes its messages and
 //! writes their flags, over the filesystem, time and lock requests of the
 //! library, its index synced at each call, no session kept. A store marks
@@ -37,6 +38,7 @@ use io_pim::{
             PimDeletion, PimMessage, PimMessageAdd, PimMessageCopy, PimMessageGet, PimMessageMove,
             PimMessageTrash, PimMessagesDeleted, PimMessagesDone, pim_message_missing,
         },
+        search::{PimEnvelopeSearch, PimSearch, pim_envelopes_sort},
     },
 };
 use log::warn;
@@ -296,13 +298,14 @@ impl MboxPimBackend {
         Err(backend("The mbox rewrite found its index stale twice"))
     }
 
-    /// The envelope of every message of the file at `path` in file order,
-    /// pseudo message aside, its flags from the index, and the ids of the
-    /// messages holding no header field.
+    /// The envelope of every message of the file at `path` in file order
+    /// the search keeps, pseudo message aside, its flags from the index,
+    /// and the ids of the messages holding no header field.
     async fn envelopes<V: FsIo>(
         &self,
         io: Io<V>,
         path: &MboxFsPath,
+        search: Option<&PimSearch<'_>>,
     ) -> Read<(Vec<PimEnvelope>, Vec<String>)> {
         let index = self.index(io, path).await?;
         let opts = self.session.entry_get_options();
@@ -310,17 +313,62 @@ impl MboxPimBackend {
 
         for entry in index.messages() {
             let message = mbox_entry_get(io, path, entry, &opts).await?;
-            match pim_envelope(&message.contents) {
-                None => headerless.push(entry.id.clone()),
-                Some(envelope) => envelopes.push(PimEnvelope {
+            let Some(envelope) = pim_envelope(&message.contents) else {
+                headerless.push(entry.id.clone());
+                continue;
+            };
+            let flags = pim_flags(entry.flags.iter().filter_map(flag));
+            if search.is_none_or(|search| search.matches(&message.contents, &flags)) {
+                envelopes.push(PimEnvelope {
                     id: entry.id.clone(),
-                    flags: pim_flags(entry.flags.iter().filter_map(flag)),
+                    flags,
                     ..envelope
-                }),
+                });
             }
         }
 
         Ok((envelopes, headerless))
+    }
+
+    /// The envelopes of the mbox file `mailbox` names the search keeps,
+    /// sorted in its order, else most recent first, and page `page` of
+    /// them; the count of messages read; an item error for each holding
+    /// no header field, on the first page only. A read finding the index
+    /// stale starts over once.
+    async fn envelopes_page<V: FsIo>(
+        &self,
+        io: Io<V>,
+        mailbox: &str,
+        search: Option<&PimSearch<'_>>,
+        page: u32,
+        size: Option<u32>,
+    ) -> Result<(PimEnvelopes, u64)> {
+        let path = self.open(io, mailbox).await?;
+        let read = match self.envelopes(io, &path, search).await {
+            Err(MboxClientError::EntryGet(MboxEntryGetError::Stale(_))) => {
+                self.envelopes(io, &path, search).await
+            }
+            read => read,
+        };
+        let (mut envelopes, headerless) = read.map_err(failed)?;
+        let count = (envelopes.len() + headerless.len()) as u64;
+        pim_envelopes_sort(&mut envelopes, search.and_then(|search| search.sort));
+        let (envelopes, more) = pim_envelopes_page(envelopes, page, size);
+        let errors = headerless.into_iter().filter(|_| page <= 1).map(|id| {
+            let text = "Cannot parse the message: it holds no header field";
+            (
+                Some(id),
+                PimError::new(PimErrorCode::MessageUnreadable, text),
+            )
+        });
+
+        let envelopes = PimEnvelopes {
+            envelopes,
+            more,
+            total: None,
+            errors: errors.collect(),
+        };
+        Ok((envelopes, count))
     }
 }
 
@@ -506,30 +554,28 @@ impl<V: FsIo> PimEnvelopeList<V> for MboxPimBackend {
         size: Option<u32>,
         _attachment: bool,
     ) -> Result<PimEnvelopes> {
-        let path = self.open(io, mailbox).await?;
-        let read = match self.envelopes(io, &path).await {
-            Err(MboxClientError::EntryGet(MboxEntryGetError::Stale(_))) => {
-                self.envelopes(io, &path).await
-            }
-            read => read,
-        };
-        let (envelopes, headerless) = read.map_err(failed)?;
-        let total = Some((envelopes.len() + headerless.len()) as u64);
-        let (envelopes, more) = pim_envelopes_page(envelopes, page, size);
-        let errors = headerless.into_iter().filter(|_| page <= 1).map(|id| {
-            let text = "Cannot parse the message: it holds no header field";
-            (
-                Some(id),
-                PimError::new(PimErrorCode::MessageUnreadable, text),
-            )
-        });
-
+        let (envelopes, count) = self.envelopes_page(io, mailbox, None, page, size).await?;
         Ok(PimEnvelopes {
-            envelopes,
-            more,
-            total,
-            errors: errors.collect(),
+            total: Some(count),
+            ..envelopes
         })
+    }
+}
+
+impl<V: FsIo> PimEnvelopeSearch<V> for MboxPimBackend {
+    /// The envelopes [`PimEnvelopeList`] reads, those of the messages the
+    /// search matches, sorted in its order, paged in memory, no total.
+    async fn envelope_search(
+        &mut self,
+        io: Io<V>,
+        mailbox: &str,
+        search: &PimSearch<'_>,
+        page: u32,
+        size: Option<u32>,
+        _attachment: bool,
+    ) -> Result<PimEnvelopes> {
+        let page = self.envelopes_page(io, mailbox, Some(search), page, size);
+        Ok(page.await?.0)
     }
 }
 
