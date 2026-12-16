@@ -1,11 +1,13 @@
 //! # PIM
 //!
 //! mbox as a backend of io-pim's contract: [`MboxPimBackend`] lists the
-//! mbox files of a store and the envelopes of one, and appends a message
-//! to one, over the filesystem, time and lock requests of the library, its
-//! index synced at each call, no session kept.
+//! mbox files of a store and the envelopes of one, appends a message to
+//! one and writes the flags of its messages, over the filesystem, time and
+//! lock requests of the library, its index synced at each call, no session
+//! kept.
 
 use alloc::{
+    collections::BTreeMap,
     format,
     string::{String, ToString},
     vec::Vec,
@@ -22,13 +24,13 @@ use io_pim::{
     error::{PimError, PimErrorCode, Result},
     mail::{
         envelope::{PimEnvelope, PimEnvelopeList, PimEnvelopes, pim_envelope, pim_envelopes_page},
-        flag::{PimFlag, PimFlagIana, pim_flags},
+        flag::{PimFlag, PimFlagIana, PimFlagOp, PimFlagWrite, PimFlagged, pim_flags},
         mailbox::{
             PimMailbox, PimMailboxCreate, PimMailboxDelete, PimMailboxList, PimMailboxRename,
             PimMailboxRole, PimMailboxes, pim_mailbox_duplicate, pim_mailbox_holds,
             pim_mailbox_level,
         },
-        message::PimMessageAdd,
+        message::{PimMessageAdd, pim_message_missing},
     },
 };
 use log::warn;
@@ -38,6 +40,9 @@ use crate::{
     entry::{
         append::{MboxEntryAppendItem, MboxEntryAppendOptions, mbox_entry_append},
         get::{MboxEntryGetError, mbox_entry_get},
+        update::{
+            MboxEntryUpdateEdit, MboxEntryUpdateError, MboxEntryUpdateOptions, mbox_entry_update,
+        },
     },
     flag::{MboxFlag, MboxFlags, MboxKeyword},
     from_line::{HEAD_LEN, MboxFromLine},
@@ -155,6 +160,49 @@ impl MboxPimBackend {
                 "Cannot {verb} `{name}`: it is the spool `mbox.inbox` names, which the mail \
                 system delivers to"
             )));
+        }
+
+        Ok(())
+    }
+
+    /// Renames the mbox to the full name `to`, its Thunderbird `.sbd`
+    /// following so its children keep their parent; the spool, a directory
+    /// and an existing target are refused.
+    pub async fn rename<V: FsIo>(&self, io: Io<V>, mailbox: &str, to: &str) -> Result<()> {
+        let thunderbird = self.session.store.thunderbird;
+        refuse_name(mailbox, thunderbird)?;
+        refuse_name(to, thunderbird)?;
+
+        let from_path = self.resolve(io, mailbox).await?;
+        let to_path = self.session.mbox_resolve(to).map_err(failed)?;
+        self.refuse_spool(io, &from_path, "rename", mailbox).await?;
+        self.refuse_spool(io, &to_path, "rename a mailbox to", to)
+            .await?;
+        if is_dir(io, &from_path).await {
+            return Err(backend(format!(
+                "Cannot rename `{mailbox}`: it is a directory holding mailboxes, not an mbox"
+            )));
+        }
+
+        let (from_sbd, to_sbd) = (from_path.with_suffix(SBD), to_path.with_suffix(SBD));
+        let subtree = thunderbird && is_dir(io, &from_sbd).await;
+        if subtree && io.path_meta(to_sbd.as_str()).await.is_ok() {
+            return Err(backend(format!(
+                "Cannot rename mbox `{mailbox}` to `{to}`: {to_sbd} already exists"
+            )));
+        }
+
+        let renamed = mbox_rename(io, &from_path, &to_path).await;
+        renamed.map_err(|err| failed(err.into()))?;
+
+        if subtree && let Err(err) = io.path_rename(from_sbd.as_str(), to_sbd.as_str()).await {
+            if let Err(back) = mbox_rename(io, &to_path, &from_path).await {
+                let back = MboxClientError::from(back);
+                let text = "Cannot move the renamed mbox back";
+                return Err(PimError::wrapped(PimErrorCode::Backend, text, &back));
+            }
+            let text = format!("Cannot rename {from_sbd} to {to_sbd}");
+            return Err(PimError::wrapped(PimErrorCode::Backend, text, &err));
         }
 
         Ok(())
@@ -312,42 +360,8 @@ impl<V: FsIo> PimMailboxRename<V> for MboxPimBackend {
             Some((parent, _)) => format!("{parent}/{name}"),
             None => name.to_string(),
         };
-        let thunderbird = self.session.store.thunderbird;
-        refuse_name(mailbox, thunderbird)?;
-        refuse_name(&to, thunderbird)?;
 
-        let from_path = self.resolve(io, mailbox).await?;
-        let to_path = self.session.mbox_resolve(to.as_str()).map_err(failed)?;
-        self.refuse_spool(io, &from_path, "rename", mailbox).await?;
-        self.refuse_spool(io, &to_path, "rename a mailbox to", &to)
-            .await?;
-        if is_dir(io, &from_path).await {
-            return Err(backend(format!(
-                "Cannot rename `{mailbox}`: it is a directory holding mailboxes, not an mbox"
-            )));
-        }
-
-        let (from_sbd, to_sbd) = (from_path.with_suffix(SBD), to_path.with_suffix(SBD));
-        let subtree = thunderbird && is_dir(io, &from_sbd).await;
-        if subtree && io.path_meta(to_sbd.as_str()).await.is_ok() {
-            return Err(backend(format!(
-                "Cannot rename mbox `{mailbox}` to `{to}`: {to_sbd} already exists"
-            )));
-        }
-
-        let renamed = mbox_rename(io, &from_path, &to_path).await;
-        renamed.map_err(|err| failed(err.into()))?;
-
-        if subtree && let Err(err) = io.path_rename(from_sbd.as_str(), to_sbd.as_str()).await {
-            if let Err(back) = mbox_rename(io, &to_path, &from_path).await {
-                let back = MboxClientError::from(back);
-                let text = "Cannot move the renamed mbox back";
-                return Err(PimError::wrapped(PimErrorCode::Backend, text, &back));
-            }
-            let text = format!("Cannot rename {from_sbd} to {to_sbd}");
-            return Err(PimError::wrapped(PimErrorCode::Backend, text, &err));
-        }
-
+        self.rename(io, mailbox, &to).await?;
         Ok((Some(to.clone()), to))
     }
 }
@@ -451,16 +465,7 @@ impl<V: MboxClientIo> PimMessageAdd<V> for MboxPimBackend {
         flags: &[PimFlag],
     ) -> Result<Option<String>> {
         let path = self.open(io, mailbox).await?;
-        let flags = flags.iter().map(|flag| match flag.iana {
-            Some(PimFlagIana::Seen) => Ok(MboxFlag::Seen),
-            Some(PimFlagIana::Answered) => Ok(MboxFlag::Answered),
-            Some(PimFlagIana::Flagged) => Ok(MboxFlag::Flagged),
-            Some(PimFlagIana::Draft) => Ok(MboxFlag::Draft),
-            Some(PimFlagIana::Deleted) => Ok(MboxFlag::Deleted),
-            _ => MboxKeyword::new(flag.raw.clone()).map(MboxFlag::Keyword),
-        });
-        let flags: core::result::Result<MboxFlags, _> = flags.collect();
-        let mut flags = flags.map_err(backend)?;
+        let mut flags = mbox_flags(flags)?;
         if flags.contains(&MboxFlag::Seen) {
             flags.insert(MboxFlag::Old);
         }
@@ -486,6 +491,97 @@ impl<V: MboxClientIo> PimMessageAdd<V> for MboxPimBackend {
         let text = format!("Cannot find the message appended to {path}");
         Ok(Some(entry.ok_or_else(|| backend(text))?.id.clone()))
     }
+}
+
+impl<V: MboxClientIo> PimFlagWrite<V> for MboxPimBackend {
+    /// Adds, removes or sets `flags` on the messages of `ids` the file the
+    /// mailbox names holds, in one rewrite under lock, none when it holds
+    /// none of them; a keyword the file would not give back is refused. A
+    /// set keeps `O` (old), so a read message never turns new again, and a
+    /// seen one is marked old too, as mutt does. A rewrite finding the
+    /// index stale starts over once, the file scanned under the lock.
+    async fn flag_write(
+        &mut self,
+        io: Io<V>,
+        mailbox: &str,
+        ids: &[&str],
+        flags: &[PimFlag],
+        op: PimFlagOp,
+    ) -> Result<PimFlagged> {
+        let path = self.open(io, mailbox).await?;
+        let flags = mbox_flags(flags)?;
+        let (temp_dir, temp_fallback_dir) = self.session.temp_dirs();
+        let opts = MboxEntryUpdateOptions {
+            lock: self.session.lock.clone(),
+            scanner: self.session.scanner.clone(),
+            chunk_size: self.session.chunk_size,
+            temp_dir,
+            temp_fallback_dir,
+        };
+
+        for rescan in [false, true] {
+            let index = self.index(io, &path).await.map_err(failed)?;
+            let (mut edits, mut errors) = (BTreeMap::new(), Vec::new());
+
+            for id in ids {
+                let Some(entry) = index.get(id).filter(|entry| !entry.pseudo) else {
+                    errors.push(pim_message_missing(id));
+                    continue;
+                };
+                let mut next = entry.flags.clone();
+                match op {
+                    PimFlagOp::Add => next.extend(flags.iter().cloned()),
+                    PimFlagOp::Remove => flags.iter().for_each(|flag| _ = next.remove(flag)),
+                    PimFlagOp::Set => {
+                        next = flags.clone();
+                        if entry.flags.contains(&MboxFlag::Old) {
+                            next.insert(MboxFlag::Old);
+                        }
+                    }
+                }
+                if next.contains(&MboxFlag::Seen) {
+                    next.insert(MboxFlag::Old);
+                }
+                edits.insert(entry.id.clone(), MboxEntryUpdateEdit::Flags(next));
+            }
+
+            let count = edits.len();
+            if count == 0 {
+                return Ok(PimFlagged { count, errors });
+            }
+
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default();
+            let index = (!rescan).then_some(index);
+            let updated = mbox_entry_update(io, &path, &edits, index, &opts, now).await;
+            match abort_failed(io, updated).await {
+                Err(MboxClientError::EntryUpdate(MboxEntryUpdateError::Stale(_))) if !rescan => {}
+                updated => {
+                    updated.map_err(failed)?;
+                    return Ok(PimFlagged { count, errors });
+                }
+            }
+        }
+
+        Err(backend("The mbox rewrite found its index stale twice"))
+    }
+}
+
+/// The mbox flags of `flags`, a keyword the file would not give back
+/// refused.
+fn mbox_flags(flags: &[PimFlag]) -> Result<MboxFlags> {
+    let flags = flags.iter().map(|flag| match flag.iana {
+        Some(PimFlagIana::Seen) => Ok(MboxFlag::Seen),
+        Some(PimFlagIana::Answered) => Ok(MboxFlag::Answered),
+        Some(PimFlagIana::Flagged) => Ok(MboxFlag::Flagged),
+        Some(PimFlagIana::Draft) => Ok(MboxFlag::Draft),
+        Some(PimFlagIana::Deleted) => Ok(MboxFlag::Deleted),
+        _ => MboxKeyword::new(flag.raw.clone()).map(MboxFlag::Keyword),
+    });
+    flags
+        .collect::<core::result::Result<_, _>>()
+        .map_err(backend)
 }
 
 /// The flag of an mbox flag, `None` for `O` (old), which no keyword names.

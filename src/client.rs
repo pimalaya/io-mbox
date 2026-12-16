@@ -140,7 +140,7 @@ impl MboxSession {
 
     /// The directory of the temporary files, and the fallback one when
     /// none is configured.
-    fn temp_dirs(&self) -> (Option<MboxFsPath>, Option<MboxFsPath>) {
+    pub(crate) fn temp_dirs(&self) -> (Option<MboxFsPath>, Option<MboxFsPath>) {
         match &self.temp_dir {
             Some(dir) => (Some(dir.clone()), None),
             None => (None, self.temp_fallback_dir.clone()),
