@@ -1,10 +1,11 @@
 //! # PIM
 //!
 //! mbox as a backend of io-pim's contract: [`MboxPimBackend`] lists the
-//! mbox files of a store and the envelopes of one, appends a message to
-//! one, copies, moves and removes its messages and writes their flags,
-//! over the filesystem, time and lock requests of the library, its index
-//! synced at each call, no session kept. A store marks no trash.
+//! mbox files of a store and the envelopes of one, reads a message and
+//! appends one to a file, copies, moves and removes its messages and
+//! writes their flags, over the filesystem, time and lock requests of the
+//! library, its index synced at each call, no session kept. A store marks
+//! no trash.
 
 use core::time::Duration;
 
@@ -33,8 +34,8 @@ use io_pim::{
             pim_mailbox_level,
         },
         message::{
-            PimDeletion, PimMessageAdd, PimMessageCopy, PimMessageMove, PimMessageTrash,
-            PimMessagesDeleted, PimMessagesDone, pim_message_missing,
+            PimDeletion, PimMessage, PimMessageAdd, PimMessageCopy, PimMessageGet, PimMessageMove,
+            PimMessageTrash, PimMessagesDeleted, PimMessagesDone, pim_message_missing,
         },
     },
 };
@@ -66,6 +67,16 @@ use crate::{
 
 /// The suffixes of the side files other tools keep beside an mbox.
 const SIDE_FILES: [&str; 3] = [".lock", ".lck", ".msf"];
+/// The header fields the store keeps its flags in, which a read leaves
+/// out.
+const STORE_FIELDS: [&str; 6] = [
+    "Status",
+    "X-Status",
+    "X-Keywords",
+    "X-Mozilla-Status",
+    "X-Mozilla-Status2",
+    "X-Mozilla-Keys",
+];
 
 /// The result of a command, its failure as the library gives it.
 type Read<T> = core::result::Result<T, MboxClientError>;
@@ -522,6 +533,52 @@ impl<V: FsIo> PimEnvelopeList<V> for MboxPimBackend {
     }
 }
 
+impl<V: MboxClientIo> PimMessageGet<V> for MboxPimBackend {
+    /// Reads the message of the file the mailbox names, unquoted and
+    /// without the [`STORE_FIELDS`] nor, on mboxcl, `Content-Length`; its
+    /// flags from the index. A read finding the index stale starts over
+    /// once. With `seen`, the seen flag added as [`PimFlagWrite`] adds it.
+    async fn message_get(
+        &mut self,
+        io: Io<V>,
+        mailbox: &str,
+        id: &str,
+        seen: bool,
+    ) -> Result<PimMessage> {
+        let path = self.open(io, mailbox).await?;
+        let opts = self.session.entry_get_options();
+        let mut stale = false;
+
+        let (contents, mut flags) = loop {
+            let index = self.index(io, &path).await.map_err(failed)?;
+            let Some(entry) = index.get(id).filter(|entry| !entry.pseudo) else {
+                let text = format!("Message `{id}` not found in mbox {path}");
+                return Err(PimError::new(PimErrorCode::MessageNotFound, text));
+            };
+            match mbox_entry_get(io, &path, entry, &opts).await {
+                Err(MboxEntryGetError::Stale(_)) if !stale => stale = true,
+                read => {
+                    let read = read.map_err(|err| failed(err.into()))?;
+                    let flags = Vec::from_iter(entry.flags.iter().filter_map(flag));
+                    break (read.contents, flags);
+                }
+            }
+        };
+
+        if seen {
+            let seen = [PimFlag::from_iana(PimFlagIana::Seen)];
+            self.flag_write(io, mailbox, &[id], &seen, PimFlagOp::Add)
+                .await?;
+            flags.extend(seen);
+        }
+
+        let length = self.session.format.has_content_length();
+        let raw = strip(&contents, length);
+        let flags = pim_flags(flags);
+        Ok(PimMessage { raw, flags })
+    }
+}
+
 impl<V: MboxClientIo> PimMessageAdd<V> for MboxPimBackend {
     /// Appends the message to the file the mailbox names under lock, its
     /// flags in its flag fields, a seen one marked old too as mutt does; a
@@ -744,6 +801,36 @@ fn flag(flag: &MboxFlag) -> Option<PimFlag> {
         MboxFlag::Old => return None,
     };
     Some(PimFlag::from_iana(iana))
+}
+
+/// The message `contents` without the header fields of [`STORE_FIELDS`],
+/// nor `Content-Length` when `length`, their folded lines included.
+fn strip(contents: &[u8], length: bool) -> Vec<u8> {
+    let mut out = Vec::with_capacity(contents.len());
+    let mut dropping = false;
+    let mut lines = contents.split_inclusive(|b| *b == b'\n');
+
+    for line in lines.by_ref() {
+        if line == b"\n" || line == b"\r\n" {
+            out.extend_from_slice(line);
+            break;
+        }
+
+        if !matches!(line.first(), Some(b' ' | b'\t')) {
+            let name = line.split(|b| *b == b':').next().unwrap_or_default();
+            let store = STORE_FIELDS.iter();
+            dropping = store
+                .chain(length.then_some(&"Content-Length"))
+                .any(|field| name.eq_ignore_ascii_case(field.as_bytes()));
+        }
+
+        if !dropping {
+            out.extend_from_slice(line);
+        }
+    }
+
+    lines.for_each(|line| out.extend_from_slice(line));
+    out
 }
 
 /// Refuses an mbox name empty, absolute or holding `..`, or one holding a
