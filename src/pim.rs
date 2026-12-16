@@ -5,12 +5,9 @@
 //! to one, over the filesystem, time and lock requests of the library, its
 //! index synced at each call, no session kept.
 
-use core::cmp::Reverse;
-
 use alloc::{
     format,
     string::{String, ToString},
-    vec,
     vec::Vec,
 };
 
@@ -24,11 +21,12 @@ use io_fs::{FsAsk, FsError, FsIo, path::FsKind};
 use io_pim::{
     error::{PimError, PimErrorCode, Result},
     mail::{
-        envelope::{PimEnvelope, PimEnvelopeList, PimEnvelopes, pim_envelope},
+        envelope::{PimEnvelope, PimEnvelopeList, PimEnvelopes, pim_envelope, pim_envelopes_page},
         flag::{PimFlag, PimFlagIana, pim_flags},
         mailbox::{
             PimMailbox, PimMailboxCreate, PimMailboxDelete, PimMailboxList, PimMailboxRename,
-            PimMailboxRole, PimMailboxes, pim_mailbox_level,
+            PimMailboxRole, PimMailboxes, pim_mailbox_duplicate, pim_mailbox_holds,
+            pim_mailbox_level,
         },
         message::PimMessageAdd,
     },
@@ -227,9 +225,7 @@ impl<V: FsIo> PimMailboxList<V> for MboxPimBackend {
                     }
                     Err(err) => {
                         let text = "Cannot count the messages of the mailbox";
-                        let mut item = PimError::new(PimErrorCode::MailboxUnreadable, text);
-                        item.sources = vec![err.text];
-                        item.sources.extend(err.sources);
+                        let item = err.wrap(PimErrorCode::MailboxUnreadable, text);
                         errors.push((Some(name.clone()), item));
                         (None, None)
                     }
@@ -294,12 +290,7 @@ impl<V: FsIo> PimMailboxCreate<V> for MboxPimBackend {
         let meta = io.path_meta(path.as_str()).await;
         let file = meta.is_ok_and(|meta| meta.kind == FsKind::File);
         if file && let MboxClientError::MboxCreate(MboxCreateError::AlreadyExists(_)) = err {
-            let text = format!("Cannot create mailbox `{name}`: it exists already");
-            return Err(PimError::wrapped(
-                PimErrorCode::MailboxDuplicate,
-                text,
-                &err,
-            ));
+            return Err(pim_mailbox_duplicate(&name, Some(&err)));
         }
 
         Err(failed(err))
@@ -385,10 +376,7 @@ impl<V: MboxClientIo> PimMailboxDelete<V> for MboxPimBackend {
             let names = listed.into_iter().map(|mbox| mbox.name.to_string());
             let children = Vec::from_iter(names.filter(|child| child.starts_with(&prefix)));
             if !children.is_empty() {
-                return Err(backend(format!(
-                    "Cannot delete mbox `{mailbox}`: it holds `{}`; delete them first",
-                    children.join("`, `")
-                )));
+                return Err(pim_mailbox_holds("mbox", mailbox, &children));
             }
         }
 
@@ -430,20 +418,9 @@ impl<V: FsIo> PimEnvelopeList<V> for MboxPimBackend {
             }
             read => read,
         };
-        let (mut envelopes, headerless) = read.map_err(failed)?;
-
-        envelopes.sort_by_key(|envelope| Reverse(envelope.date));
+        let (envelopes, headerless) = read.map_err(failed)?;
         let total = Some((envelopes.len() + headerless.len()) as u64);
-        let count = envelopes.len() as u64;
-        let page = page.max(1);
-        let more = size.is_some_and(|size| u64::from(page) * u64::from(size) < count);
-
-        if let Some(size) = size {
-            let skip = (page - 1) as usize * size as usize;
-            let kept = envelopes.into_iter().skip(skip).take(size as usize);
-            envelopes = kept.collect();
-        }
-
+        let (envelopes, more) = pim_envelopes_page(envelopes, page, size);
         let errors = headerless.into_iter().filter(|_| page <= 1).map(|id| {
             let text = "Cannot parse the message: it holds no header field";
             (
@@ -482,13 +459,8 @@ impl<V: MboxClientIo> PimMessageAdd<V> for MboxPimBackend {
             Some(PimFlagIana::Deleted) => Ok(MboxFlag::Deleted),
             _ => MboxKeyword::new(flag.raw.clone()).map(MboxFlag::Keyword),
         });
-        let mut flags: MboxFlags =
-            flags
-                .collect::<core::result::Result<_, _>>()
-                .map_err(|err| {
-                    let text = err.to_string();
-                    PimError::new(PimErrorCode::Backend, text)
-                })?;
+        let flags: core::result::Result<MboxFlags, _> = flags.collect();
+        let mut flags = flags.map_err(backend)?;
         if flags.contains(&MboxFlag::Seen) {
             flags.insert(MboxFlag::Old);
         }
