@@ -639,13 +639,17 @@ async fn is_dir<V: FsIo>(io: Io<V>, path: &MboxFsPath) -> bool {
     meta.is_ok_and(|meta| meta.kind == FsKind::Dir)
 }
 
-/// A command failure, under `backend`: a busy lock, a file replaced or
-/// changing behind it said worth a retry, a dotlock the user may not
-/// create naming the key that skips it, any other with its causes.
+/// A command failure: a lock another process holds under `busy`, said
+/// worth a retry; under `backend` a file replaced or changing behind it
+/// said worth a retry, a dotlock the user may not create naming the key
+/// that skips it, any other with its causes.
 fn failed(err: MboxClientError) -> PimError {
-    let text = if err.lock_busy().is_some() {
-        format!("{err}; retry once it is released")
-    } else if err.mbox_replaced().is_some() {
+    if err.lock_busy().is_some() {
+        let text = format!("{err}; retry once it is released");
+        return PimError::new(PimErrorCode::Busy, text);
+    }
+
+    let text = if err.mbox_replaced().is_some() {
         format!("{err}; retry")
     } else if err.mbox_changing().is_some() {
         err.to_string()
