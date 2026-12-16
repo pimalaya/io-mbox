@@ -1003,3 +1003,69 @@ fn failed(err: MboxClientError) -> PimError {
 fn backend(err: impl ToString) -> PimError {
     PimError::new(PimErrorCode::Backend, err)
 }
+
+#[cfg(test)]
+mod tests {
+    use alloc::{string::String, vec::Vec};
+
+    use io_pim::mail::flag::PimFlag;
+
+    use crate::flag::MboxFlag;
+
+    use super::{flag, mbox_flags, refuse_name, strip};
+
+    #[test]
+    fn a_read_strips_the_store_fields_folded_lines_included_header_only() {
+        let message = b"Status: RO\r\nSubject: hi\r\nX-Keywords: a,\r\n b\r\n\
+            Content-Length: 3\r\n\r\nStatus: kept\r\n";
+        let stripped = strip(message, false);
+        let kept = b"Subject: hi\r\nContent-Length: 3\r\n\r\nStatus: kept\r\n";
+        assert_eq!(
+            String::from_utf8_lossy(kept),
+            String::from_utf8_lossy(&stripped)
+        );
+        let stripped = strip(message, true);
+        let kept = b"Subject: hi\r\n\r\nStatus: kept\r\n";
+        assert_eq!(
+            String::from_utf8_lossy(kept),
+            String::from_utf8_lossy(&stripped)
+        );
+    }
+
+    #[test]
+    fn a_name_no_listing_would_show_is_refused() {
+        let refused = |name, thunderbird| match refuse_name(name, thunderbird) {
+            Ok(()) => None,
+            Err(err) => Some(err.text),
+        };
+        let empty = String::from("Mbox name must not be empty");
+        assert_eq!(Some(empty), refused("", false));
+        let escaping = "Invalid mbox name `a/../b`: it must be relative and must not contain `..`";
+        assert_eq!(Some(String::from(escaping)), refused("a/../b", false));
+        let side = "Invalid mbox name `a/b.lock`: `b.lock` names a hidden file or the side \
+            file of another tool, which no listing shows";
+        assert_eq!(Some(String::from(side)), refused("a/b.lock", false));
+        assert!(refused(".hidden", false).is_some());
+        assert_eq!(None, refused("a.sbd/b", false));
+        assert!(
+            refused("a.sbd/b", true)
+                .unwrap()
+                .contains("`a.sbd` ends in `.sbd`")
+        );
+    }
+
+    /// `O` gives no flag, and a keyword holding a comma or a blank is
+    /// refused, the file not giving it back.
+    #[test]
+    fn flags_map_to_status_letters_else_checked_keywords() {
+        let flags = ["\\Seen", "\\Deleted", "$Junk"].map(PimFlag::from_raw);
+        let Ok(mapped) = mbox_flags(&flags) else {
+            panic!("the flags were refused");
+        };
+        let mapped = Vec::from_iter(mapped.iter().filter_map(flag).map(|flag| flag.raw));
+        assert_eq!(vec!["\\Seen", "\\Deleted", "$Junk"], mapped);
+        assert!(flag(&MboxFlag::Old).is_none());
+        assert!(mbox_flags(&[PimFlag::from_raw("a b")]).is_err());
+        assert!(mbox_flags(&[PimFlag::from_raw("a,b")]).is_err());
+    }
+}
