@@ -78,7 +78,7 @@ libc = "0.2"
 io-free = { git = "https://github.com/pimalaya/io-free", branch = "master" }
 io-fs = { git = "https://github.com/pimalaya/io-fs", branch = "master" }
 io-fs-std = { git = "https://github.com/pimalaya/io-fs-std", branch = "master" }
-io-pim.git = "https://github.com/pimalaya/io-pim"
+io-pim = { path = "../io-pim" }
 io-process = { git = "https://github.com/pimalaya/io-process", branch = "master" }
 io-time = { git = "https://github.com/pimalaya/io-time", branch = "master" }
 io-time-std = { git = "https://github.com/pimalaya/io-time-std", branch = "master" }

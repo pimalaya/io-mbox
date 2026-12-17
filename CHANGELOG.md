@@ -46,6 +46,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Added `lock()` on the errors of the writes, the lock error a write failed with.
 - Added `mbox_replaced()` on the errors of the writes and on `MboxClientError`, the mbox a write found replaced behind its locks, whichever coroutine ran it.
 - Added `mbox_changing()` on `MboxIndexSyncError`, the errors of the update and the move, and `MboxClientError`, the mbox an index sync gave up on as changing.
+- Added to the `pim` feature the declarations of io-pim's `apps-only-declare`: `MboxPimBackend` implements `PimCapabilities` (the rows of what an mbox store serves of the contract, each with its level and note), a stateless `PimSession` and, with the contract's `Unsupported` defaults, `PimSubmit`, `PimVacationGet` and `PimVacationSet`, so that io-pim's `pim_backends!` delegates every capability to it.
 
 ### Fixed
 
