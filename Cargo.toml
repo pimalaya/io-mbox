@@ -75,10 +75,10 @@ libc = { version = "0.2", optional = true }
 libc = "0.2"
 
 [patch.crates-io]
-io-free = { path = "../io-free" }
-io-fs = { path = "../io-fs" }
-io-fs-std = { path = "../io-fs-std" }
-io-pim = { path = "../io-pim" }
-io-process = { path = "../io-process" }
-io-time = { path = "../io-time" }
-io-time-std = { path = "../io-time-std" }
+io-free = { git = "https://github.com/pimalaya/io-free", branch = "master" }
+io-fs = { git = "https://github.com/pimalaya/io-fs", branch = "master" }
+io-fs-std = { git = "https://github.com/pimalaya/io-fs-std", branch = "master" }
+io-pim.git = "https://github.com/pimalaya/io-pim"
+io-process = { git = "https://github.com/pimalaya/io-process", branch = "master" }
+io-time = { git = "https://github.com/pimalaya/io-time", branch = "master" }
+io-time-std = { git = "https://github.com/pimalaya/io-time-std", branch = "master" }
