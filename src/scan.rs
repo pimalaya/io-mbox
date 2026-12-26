@@ -106,15 +106,6 @@ pub struct MboxScanner {
     depth: u8,
 }
 
-/// A scan of the range a `Content-Length` protects, ignoring it.
-#[derive(Debug)]
-struct Shadow {
-    /// The protected message, cut before the first `From_` line.
-    first: MboxEntry,
-    /// The scan from that line on, holding the entries it completed.
-    scanner: MboxScanner,
-}
-
 impl MboxScanner {
     /// Builds a scanner starting at `offset`, which must open a line
     /// that may be a `From_` line: the start of the file, or the `From_`
@@ -553,6 +544,15 @@ impl MboxScanner {
     }
 }
 
+/// A scan of the range a `Content-Length` protects, ignoring it.
+#[derive(Debug)]
+struct Shadow {
+    /// The protected message, cut before the first `From_` line.
+    first: MboxEntry,
+    /// The scan from that line on, holding the entries it completed.
+    scanner: MboxScanner,
+}
+
 /// The `X-Mozilla-Status` field `line`, starting at `line_offset` in its
 /// message, when its value is four hex digits.
 fn mozilla_status(line: &[u8], line_offset: u64) -> Option<MboxMozillaStatus> {
@@ -725,7 +725,10 @@ fn base32(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
+
     use alloc::vec::Vec;
+    use std::thread::Builder;
 
     use crate::{
         entry::{MboxEntry, MboxSpan},
@@ -733,6 +736,70 @@ mod tests {
         scan::{DEPTH_CAP, MboxScanner, MboxScannerOptions, base32},
     };
 
+    /// Builds `count` messages, each one the body of the one before and
+    /// declaring it whole.
+    fn nested(count: usize) -> Vec<u8> {
+        let mut units = Vec::new();
+        let mut len = b"body\n".len();
+        for _ in 0..count {
+            let unit = format!("From a@b Mon Jan  1 00:00:00 2024\nContent-Length: {len}\n\n");
+            len += unit.len();
+            units.push(unit);
+        }
+
+        let mut bytes: Vec<u8> = units.iter().rev().flat_map(|unit| unit.bytes()).collect();
+        bytes.extend_from_slice(b"body\n");
+        bytes
+    }
+
+    fn shadows(scanner: &MboxScanner) -> usize {
+        let mut count = 0;
+        let mut shadow = scanner.shadow.as_ref();
+        while let Some(next) = shadow {
+            count += 1;
+            shadow = next.scanner.shadow.as_ref();
+        }
+        count
+    }
+
+    #[test]
+    fn nested_content_lengths_open_a_bounded_number_of_scans() {
+        let opts = MboxScannerOptions {
+            content_length: true,
+            ..Default::default()
+        };
+        let bytes = nested(4000);
+        let mut scanner = MboxScanner::new(0, opts);
+
+        for line in bytes.split_inclusive(|b| *b == b'\n') {
+            assert!(scanner.feed(line).is_empty());
+            assert!(shadows(&scanner) <= DEPTH_CAP as usize);
+        }
+
+        assert_eq!(scanner.finish().len(), 1);
+    }
+
+    #[test]
+    fn a_shadow_scan_counts_no_ids() {
+        let opts = MboxScannerOptions {
+            content_length: true,
+            ..Default::default()
+        };
+        let mut scanner = MboxScanner::new(0, opts);
+        scanner.seed(["a", "b", "c"]);
+        scanner.feed(&nested(2));
+
+        let shadow = scanner.shadow.as_ref().unwrap();
+        assert!(shadow.scanner.seen.is_empty());
+    }
+
+    #[test]
+    fn base32_encodes_rfc4648_vectors() {
+        assert_eq!(base32(b""), "");
+        assert_eq!(base32(b"f"), "my");
+        assert_eq!(base32(b"fooba"), "mzxw6ytb");
+        assert_eq!(base32(b"foobar"), "mzxw6ytboi");
+    }
     fn scan(bytes: &[u8], chunk: usize, opts: MboxScannerOptions) -> Vec<MboxEntry> {
         let mut scanner = MboxScanner::new(0, opts);
         let mut entries = Vec::new();
@@ -940,50 +1007,6 @@ body two
         check_invariants(&bytes, opts);
     }
 
-    /// Builds `count` messages, each one the body of the one before and
-    /// declaring it whole.
-    fn nested(count: usize) -> Vec<u8> {
-        let mut units = Vec::new();
-        let mut len = b"body\n".len();
-        for _ in 0..count {
-            let unit = format!("From a@b Mon Jan  1 00:00:00 2024\nContent-Length: {len}\n\n");
-            len += unit.len();
-            units.push(unit);
-        }
-
-        let mut bytes: Vec<u8> = units.iter().rev().flat_map(|unit| unit.bytes()).collect();
-        bytes.extend_from_slice(b"body\n");
-        bytes
-    }
-
-    fn shadows(scanner: &MboxScanner) -> usize {
-        let mut count = 0;
-        let mut shadow = scanner.shadow.as_ref();
-        while let Some(next) = shadow {
-            count += 1;
-            shadow = next.scanner.shadow.as_ref();
-        }
-        count
-    }
-
-    #[test]
-    fn nested_content_lengths_open_a_bounded_number_of_scans() {
-        let opts = MboxScannerOptions {
-            content_length: true,
-            ..Default::default()
-        };
-        let bytes = nested(4000);
-        let mut scanner = MboxScanner::new(0, opts);
-
-        for line in bytes.split_inclusive(|b| *b == b'\n') {
-            assert!(scanner.feed(line).is_empty());
-            assert!(shadows(&scanner) <= DEPTH_CAP as usize);
-        }
-
-        assert_eq!(scanner.finish().len(), 1);
-    }
-
-    #[cfg(feature = "client")]
     #[test]
     fn nested_content_lengths_fit_a_small_stack() {
         let run = || {
@@ -994,7 +1017,7 @@ body two
             scan(&nested(4000), usize::MAX, opts).len()
         };
 
-        let thread = std::thread::Builder::new().stack_size(256 * 1024);
+        let thread = Builder::new().stack_size(256 * 1024);
         assert_eq!(thread.spawn(run).unwrap().join().unwrap(), 1);
     }
 
@@ -1108,20 +1131,6 @@ y
     }
 
     #[test]
-    fn a_shadow_scan_counts_no_ids() {
-        let opts = MboxScannerOptions {
-            content_length: true,
-            ..Default::default()
-        };
-        let mut scanner = MboxScanner::new(0, opts);
-        scanner.seed(["a", "b", "c"]);
-        scanner.feed(&nested(2));
-
-        let shadow = scanner.shadow.as_ref().unwrap();
-        assert!(shadow.scanner.seen.is_empty());
-    }
-
-    #[test]
     fn a_content_length_past_the_last_offset_is_ignored() {
         let opts = MboxScannerOptions {
             content_length: true,
@@ -1169,14 +1178,6 @@ y
         let entries = scan(bytes, 4096, Default::default());
         assert!(entries[0].pseudo);
         assert!(!entries[1].pseudo);
-    }
-
-    #[test]
-    fn base32_encodes_rfc4648_vectors() {
-        assert_eq!(base32(b""), "");
-        assert_eq!(base32(b"f"), "my");
-        assert_eq!(base32(b"fooba"), "mzxw6ytb");
-        assert_eq!(base32(b"foobar"), "mzxw6ytboi");
     }
 
     /// Checks what must hold whatever the input: chunking does not matter,

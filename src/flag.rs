@@ -19,21 +19,17 @@
 //!
 //! Refs: <https://doc.dovecot.org/admin_manual/mailbox_formats/mbox/>
 
-use core::fmt;
+use core::{error::Error, fmt};
 
 use alloc::{collections::BTreeSet, string::String, vec::Vec};
 
-use thiserror::Error;
+#[cfg(feature = "serde")]
+use serde::{Deserialize, Serialize};
 
 use crate::header;
 
 /// Header fields [`MboxFlags::to_header`] writes, lowercase.
 pub(crate) const FLAG_FIELDS: [&str; 3] = ["status", "x-status", "x-keywords"];
-
-/// Longest [`MboxKeyword`], in bytes.
-///
-/// Refs: <https://datatracker.ietf.org/doc/html/rfc8621#section-4.1.1>
-const KEYWORD_CAP: usize = 255;
 
 /// The `X-Mozilla-Status` bits standing for flags: read, replied, marked
 /// and expunged.
@@ -44,9 +40,41 @@ pub(crate) const MOZILLA_FLAGS: [(u16, MboxFlag); 4] = [
     (0x0008, MboxFlag::Deleted),
 ];
 
+/// Longest [`MboxKeyword`], in bytes.
+///
+/// Refs: <https://datatracker.ietf.org/doc/html/rfc8621#section-4.1.1>
+const KEYWORD_CAP: usize = 255;
+
+/// Why a string is no [`MboxKeyword`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum MboxKeywordError {
+    /// The keyword is empty.
+    Empty,
+    /// The keyword is longer than 255 bytes, its length given.
+    TooLong(usize),
+    /// The keyword holds a whitespace, a comma or a control character,
+    /// which an `X-Keywords` field would not give back.
+    Unwritable(String),
+}
+
+impl fmt::Display for MboxKeywordError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Empty => f.write_str("Mbox keyword is empty"),
+            Self::TooLong(n) => write!(f, "Mbox keyword of {n} bytes is longer than 255 bytes"),
+            Self::Unwritable(keyword) => write!(
+                f,
+                "Mbox keyword {keyword:?} holds a whitespace, a comma or a control character"
+            ),
+        }
+    }
+}
+
+impl Error for MboxKeywordError {}
+
 /// One flag of an mbox message.
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub enum MboxFlag {
     /// `Status: R`, the message was read.
     Seen,
@@ -65,9 +93,23 @@ pub enum MboxFlag {
     Keyword(MboxKeyword),
 }
 
+impl fmt::Display for MboxFlag {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Seen => f.write_str("seen"),
+            Self::Old => f.write_str("old"),
+            Self::Answered => f.write_str("answered"),
+            Self::Flagged => f.write_str("flagged"),
+            Self::Draft => f.write_str("draft"),
+            Self::Deleted => f.write_str("deleted"),
+            Self::Keyword(keyword) => f.write_str(keyword.as_str()),
+        }
+    }
+}
+
 /// A custom keyword, checked to read back as written from `X-Keywords`.
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[cfg_attr(feature = "serde", serde(try_from = "String", into = "String"))]
 pub struct MboxKeyword(String);
 
@@ -99,24 +141,23 @@ impl MboxKeyword {
     }
 }
 
-/// Why a string is no [`MboxKeyword`].
-#[derive(Clone, Debug, Eq, PartialEq, Error)]
-pub enum MboxKeywordError {
-    /// The keyword is empty.
-    #[error("Mbox keyword is empty")]
-    Empty,
-    /// The keyword is longer than 255 bytes, its length given.
-    #[error("Mbox keyword of {0} bytes is longer than 255 bytes")]
-    TooLong(usize),
-    /// The keyword holds a whitespace, a comma or a control character,
-    /// which an `X-Keywords` field would not give back.
-    #[error("Mbox keyword {0:?} holds a whitespace, a comma or a control character")]
-    Unwritable(String),
+impl TryFrom<String> for MboxKeyword {
+    type Error = MboxKeywordError;
+
+    fn try_from(keyword: String) -> Result<Self, Self::Error> {
+        Self::new(keyword)
+    }
+}
+
+impl fmt::Display for MboxKeyword {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
 }
 
 /// The flag set of an mbox message.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct MboxFlags(pub BTreeSet<MboxFlag>);
 
 impl MboxFlags {
@@ -286,26 +327,6 @@ impl MboxFlags {
     }
 }
 
-impl TryFrom<String> for MboxKeyword {
-    type Error = MboxKeywordError;
-
-    fn try_from(keyword: String) -> Result<Self, Self::Error> {
-        Self::new(keyword)
-    }
-}
-
-impl From<MboxKeyword> for String {
-    fn from(keyword: MboxKeyword) -> Self {
-        keyword.0
-    }
-}
-
-impl fmt::Display for MboxKeyword {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
 impl FromIterator<MboxFlag> for MboxFlags {
     fn from_iter<T: IntoIterator<Item = MboxFlag>>(iter: T) -> Self {
         Self(iter.into_iter().collect())
@@ -318,17 +339,9 @@ impl Extend<MboxFlag> for MboxFlags {
     }
 }
 
-impl fmt::Display for MboxFlag {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Seen => f.write_str("seen"),
-            Self::Old => f.write_str("old"),
-            Self::Answered => f.write_str("answered"),
-            Self::Flagged => f.write_str("flagged"),
-            Self::Draft => f.write_str("draft"),
-            Self::Deleted => f.write_str("deleted"),
-            Self::Keyword(keyword) => f.write_str(keyword.as_str()),
-        }
+impl From<MboxKeyword> for String {
+    fn from(keyword: MboxKeyword) -> Self {
+        keyword.0
     }
 }
 

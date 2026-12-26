@@ -12,20 +12,32 @@
 //!
 //! Refs: <https://web.archive.org/web/20160812091518/https://jdebp.eu./FGA/mail-mbox-formats.html>
 
-use core::{fmt, str::FromStr};
+use core::{error::Error, fmt, str::FromStr};
 
 use alloc::{string::String, vec::Vec};
 
-use thiserror::Error;
+#[cfg(feature = "serde")]
+use serde::{Deserialize, Serialize};
 
 /// Error returned when parsing an unknown [`MboxFormat`] name.
-#[derive(Clone, Debug, Eq, Error, PartialEq)]
-#[error("Unknown mbox format {0}, expected mboxo, mboxrd, mboxcl or mboxcl2")]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MboxFormatParseError(pub String);
+
+impl fmt::Display for MboxFormatParseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let format = &self.0;
+        write!(
+            f,
+            "Unknown mbox format {format}, expected mboxo, mboxrd, mboxcl or mboxcl2"
+        )
+    }
+}
+
+impl Error for MboxFormatParseError {}
 
 /// One of the four mbox variants.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[cfg_attr(feature = "serde", serde(rename_all = "lowercase"))]
 pub enum MboxFormat {
     /// Original format: `From ` lines quoted with one `>`, lossy.

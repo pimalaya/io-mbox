@@ -8,13 +8,18 @@
 use core::fmt;
 
 use alloc::string::String;
+#[cfg(feature = "std")]
+use std::path::{Path, PathBuf};
+
+#[cfg(feature = "serde")]
+use serde::{Deserialize, Serialize};
 
 /// Forward-slash separated literal filesystem path.
 ///
 /// Always uses `/` regardless of host OS: `std::fs` accepts `/`-paths on
 /// both Unix and Windows, so no conversion is needed in the client layer.
 #[derive(Clone, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct MboxFsPath(String);
 
 impl MboxFsPath {
@@ -109,16 +114,16 @@ impl AsRef<str> for MboxFsPath {
     }
 }
 
-#[cfg(feature = "client")]
-impl From<std::path::PathBuf> for MboxFsPath {
-    fn from(path: std::path::PathBuf) -> Self {
+#[cfg(feature = "std")]
+impl From<PathBuf> for MboxFsPath {
+    fn from(path: PathBuf) -> Self {
         Self::from(path.as_path())
     }
 }
 
-#[cfg(feature = "client")]
-impl From<&std::path::Path> for MboxFsPath {
-    fn from(path: &std::path::Path) -> Self {
+#[cfg(feature = "std")]
+impl From<&Path> for MboxFsPath {
+    fn from(path: &Path) -> Self {
         let s = path.to_string_lossy().into_owned();
         #[cfg(windows)]
         let s = s.replace('\\', "/");
@@ -126,17 +131,17 @@ impl From<&std::path::Path> for MboxFsPath {
     }
 }
 
-#[cfg(feature = "client")]
-impl AsRef<std::path::Path> for MboxFsPath {
-    fn as_ref(&self) -> &std::path::Path {
-        std::path::Path::new(&self.0)
+#[cfg(feature = "std")]
+impl AsRef<Path> for MboxFsPath {
+    fn as_ref(&self) -> &Path {
+        Path::new(&self.0)
     }
 }
 
 /// Logical mailbox name, always `/`-separated whatever the on-disk
 /// layout.
 #[derive(Clone, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct MboxPath(String);
 
 impl MboxPath {

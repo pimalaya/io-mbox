@@ -4,29 +4,29 @@ capability: client
 status: current
 ---
 
-# Std client
+# Commands and lock host
 
-How the std driver answers the coroutines.
+How the commands run the coroutines on an application's catalogue, and how the lock host answers them.
 
 ### Requirement: fcntl locks conflict with MTAs
 
-On Linux the fcntl lock SHALL be an open file description lock (`F_OFD_SETLK`), which conflicts with the classic POSIX locks MTAs take, and a classic `F_SETLK` on other Unix systems. On Windows it SHALL be a no-op.
+On Linux the fcntl lock SHALL be an open file description lock (`F_OFD_SETLK`), which conflicts with the classic POSIX locks MTAs take, and a classic `F_SETLK` on other Unix systems. On Windows it SHALL be a no-op. The lock host SHALL take it on the descriptor its io-fs-std `FsHostStd` gives (`FsHostStd::hold`), so every request on the locked mbox goes through that descriptor, a request whose path no longer leads to it refused rather than sent to another file, and SHALL release it by closing that descriptor.
 
 ### Requirement: A failed run cleans up but keeps recoverable data
 
-When a run fails, the client SHALL remove the dotlocks it created and close the files it opened. It SHALL remove a temporary file it created unless the mbox was written since: the file then holds the only intact copy of the mbox tail, and SHALL be kept and named in the error, with the mbox and the offset its first byte belongs at. An append whose write fails SHALL truncate the file back to its previous size.
+When a write fails, the coroutine SHALL release its locks, and SHALL remove the temporary file it created unless the copy back wrote to the mbox since: the file then holds the only intact copy of the mbox tail, and SHALL be kept and named in the error (`MboxEntryUpdateError::Interrupted`), with the mbox and the offset its first byte belongs at. When a write command fails, it SHALL ask the host to drop the locks it may have left (`MboxLocksAbort`), and the lock host SHALL then remove the dotlocks it created that are still its own and close the files it locked. An append whose write fails SHALL leave the file at its previous size, which the host restores.
 
 ### Requirement: The temporary file of a rewrite is private and beside the mbox
 
-The temporary file of a rewrite SHALL be created in the configured directory when there is one, else in the directory of the mbox, hidden, so it shares its filesystem, and else in the system temporary directory when the directory of the mbox cannot be written to. On Unix it SHALL be readable and writable by its owner alone.
+The temporary file of a rewrite SHALL be created, new and readable and writable by its owner alone where the platform has such permissions, in the configured directory when there is one, else in the directory of the mbox, hidden, so it shares its filesystem, and else in the fallback directory when the directory of the mbox refuses it; the commands by name SHALL take it from the session (`MboxSession::temp_fallback_dir`), where the application gives the system temporary directory. It SHALL be named after the wall clock, asked of the host (`TimeWall`) when the file is to be created, and a counter, the next name tried while one is taken.
 
 ### Requirement: A dotlock is only touched while it is this run's
 
-A dotlock SHALL hold the pid of the process. The client SHALL refresh, release or clean up a dotlock only while the file still is the one this run created, by its inode and the pid it holds. A dotlock another writer replaced SHALL be left in place, and releasing a dotlock already gone SHALL succeed.
+A dotlock SHALL hold the pid of the process. The lock host SHALL refresh, release or clean up a dotlock only while the file still is the one it created, by its inode and the pid it holds. A dotlock another writer replaced SHALL be left in place, and releasing a dotlock already gone SHALL succeed.
 
 ### Requirement: A denied dotlock names the option
 
-Failing to create a dotlock for lack of permission, as in a spool directory the user cannot write to, SHALL fail with an error telling to skip dotlocking.
+Failing to create a dotlock for lack of permission, as in a spool directory the user cannot write to, SHALL fail the acquire with an error telling to skip dotlocking (`MboxLockAcquireError::DotlockDenied`), which the client error SHALL give through `dotlock_denied`.
 
 ### Requirement: A busy lock is told apart
 
@@ -34,4 +34,61 @@ The client error SHALL tell a lock another process held past the timeout, whiche
 
 ### Requirement: Listing leaves out files that are no mbox
 
-The client's listing SHALL leave out a file below the root that does not open on a `From_` line, leading blank lines aside, as mutt refuses such a file. An empty file, a file it cannot read and the spool SHALL stay listed, but a spool that is a directory SHALL be left out.
+The listing command (`mbox_list_readable`) SHALL leave out a file below the root that does not open on a `From_` line, leading blank lines aside, as mutt refuses such a file. An empty file, a file it cannot read and the spool SHALL stay listed, but a spool that is a directory SHALL be left out.
+
+### Requirement: Commands extend the runners
+
+The `client` feature SHALL offer `MboxRun` and `MboxRunAsync`, generated by io-free's `run_traits!`, implemented for every runner whose vocabulary has `MboxClientIo` (the requests of the writing coroutines and `MboxLocksAbort`), their error `client::error::MboxClientError`, and `MboxSession`, the no_std value of a store and the options of its operations, without `std`. The commands by path SHALL be named after the coroutine they run (`mbox_create`, `mbox_index_sync`, `mbox_entry_update`) and take its arguments; those by name SHALL add the `_by_name` suffix (`mbox_entry_get_by_id` and `mbox_list_readable` where they do more), be lent the session, resolve the names through its store (`MboxSession::mbox_resolve`) and fill the options from it. A write SHALL take no wall clock: its coroutine asks io-time's `TimeWall` where it uses it. `mbox_list_readable` SHALL filter the listing coroutine's result by reading the first bytes of each listed file (`FsFileReadRange`) and the spool's metadata (`FsPathMeta`) through the catalogue. The crate SHALL ship no client building its own host.
+
+#### Scenario: A write command that was interrupted
+
+- GIVEN a catalogue whose filesystem module interrupts the ranged writes, over the lock host
+- WHEN an append by name takes its locks and is interrupted
+- THEN the command fails, the dotlock is gone and the locked file closed, and the next append takes the locks again
+
+### Requirement: The lock host is a filesystem module
+
+The lock requests SHALL route to the filesystem slot of a catalogue: `MboxLockHost` (`std` feature) SHALL be that module, serving `MboxFs` (io-fs's filesystem group through io-fs-std's `FsHostStd`, and the lock group), exported as `lock::host::Module` and `lock::host::Slot`, so an application names `io_mbox::lock::host` in its `app!` in place of io-fs-std's module, beside a time module.
+
+### Requirement: One writer per mbox per lock host
+
+`MboxLockHost` SHALL answer busy an fcntl lock of a file it locked already, by its path or, on Unix, by another path to the same file, leaving the first lock held, so two coroutines on one host never share a lock that the first unlock would drop. Its `abort`, and its answer to `MboxLocksAbort`, SHALL clean up every lock it holds, whichever coroutine took it.
+
+### Requirement: A root that is a file fails to list
+
+A listing whose root reads as missing SHALL stat it, and SHALL fail (`MboxListError::NotDir`) when something other than a directory is there; a missing root SHALL list empty.
+
+### Requirement: Each error says its own level
+
+Every error SHALL be written by hand, its `Display` saying its own level only and the error it wraps returned by `source()` alone. An error forwarding a coroutine's (a client error variant, a `Lock`, `Unlock`, `Sync`, `Copy` or `Fs` variant) SHALL forward both its message and its source. The client error's variants SHALL be named after the coroutine they carry, Target_Verb without the crate prefix (`MboxCreate`, `EntryAppend`, `IndexSync`).
+
+#### Scenario: A rewrite failing during its copy back
+
+- GIVEN a rewrite whose copy back over the mbox fails on a filesystem request
+- WHEN its error is printed
+- THEN the message names the temporary file kept and the mbox, and the filesystem failure is its source, not part of its message
+
+### Requirement: A replaced or changing mbox is told apart
+
+The error of every coroutine that can hold one SHALL give the mbox another program replaced behind the locks of a write through `mbox_replaced`, and the mbox an index sync gave up on as changing through `mbox_changing`, each error answering for itself and for the errors it wraps. The client error SHALL give both whichever coroutine failed, so a caller can offer a retry without naming a nesting. A rewrite that kept or left its temporary file (`MboxEntryUpdateError::Interrupted`, `TempLeft`) SHALL answer neither, whatever stopped it. Each answer SHALL be a match naming every variant, so an error gaining a variant, or the client error a coroutine, does not compile until it answers.
+
+#### Scenario: A move whose source was replaced
+
+- GIVEN a move whose copy is done, and another program replacing the source once the removal locked it
+- WHEN the client error is asked `mbox_replaced`
+- THEN it gives the path of the source
+
+#### Scenario: A rewrite stopped half way through its copy back
+
+- GIVEN a rewrite whose copy back wrote once before finding the mbox replaced
+- WHEN its error, naming the temporary file kept, is asked `mbox_replaced`
+- THEN it gives none
+
+#### Scenario: A move whose source keeps changing
+
+- GIVEN a move whose removal syncs a source another program rewrites in place on every pass
+- WHEN the client error is asked `mbox_changing`
+- THEN it gives the path of the source
+
+### Requirement: A message is given as bytes
+The crate SHALL parse no message: `MboxFullEntry::contents` gives its bytes, and no parser shows in the API.

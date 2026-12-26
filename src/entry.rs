@@ -17,6 +17,9 @@ pub mod update;
 
 use alloc::{string::String, vec::Vec};
 
+#[cfg(feature = "serde")]
+use serde::{Deserialize, Serialize};
+
 use crate::flag::MboxFlags;
 
 /// A message located in an mbox file.
@@ -25,7 +28,7 @@ use crate::flag::MboxFlags;
 /// where the separator is the blank line preceding the next `From_` line.
 /// `offset` points at the `From_` line, `message_offset` right after it.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct MboxEntry {
     /// Content id: a hash of the message with its volatile header fields
     /// left out, stable across flag writes and rewrites. Byte-identical
@@ -77,7 +80,7 @@ impl MboxEntry {
 
 /// A byte range, relative to [`MboxEntry::message_offset`].
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct MboxSpan {
     /// Start of the range.
     pub offset: u64,
@@ -88,7 +91,7 @@ pub struct MboxSpan {
 /// The `X-Mozilla-Status` field of a message, which Thunderbird reads its
 /// flags from before the c-client ones.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct MboxMozillaStatus {
     /// Where its four hex digits sit, relative to
     /// [`MboxEntry::message_offset`].
@@ -104,12 +107,4 @@ pub struct MboxFullEntry {
     pub entry: MboxEntry,
     /// The message bytes, unquoted, `From_` line and separator excluded.
     pub contents: Vec<u8>,
-}
-
-impl MboxFullEntry {
-    /// Parses the message with mail-parser.
-    #[cfg(feature = "parser")]
-    pub fn parsed(&self) -> Option<mail_parser::Message<'_>> {
-        mail_parser::MessageParser::new().parse(&self.contents)
-    }
 }

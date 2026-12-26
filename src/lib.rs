@@ -3,11 +3,12 @@
 
 //! # io-mbox
 //!
-//! I/O-free mbox coroutines: every filesystem access is a resumable state
-//! machine that yields a request (read these bytes at this offset, take
-//! this lock, give me the time) instead of performing it. The caller owns
-//! the syscalls and resumes the coroutine with the answers, whatever the
-//! runtime. The `client` feature ships a std-blocking driver.
+//! I/O-free mbox coroutines on [io-free](io_free): every coroutine is an
+//! `async fn` that asks its host for what it needs (read these bytes at
+//! this offset, take this lock, sleep before retrying) instead of doing
+//! it. The application owns the syscalls: its catalogue (`app!`) answers
+//! each request, whatever the runtime. The `std` feature ships the
+//! filesystem module answering the locks beside the files.
 //!
 //! ## The format
 //!
@@ -40,12 +41,31 @@
 //! creates, deletes, lists and renames whole mailboxes, and [`store`]
 //! maps mailbox names to files.
 //!
-//! Shared across them, [`coroutine`] holds the
-//! [`coroutine::MboxCoroutine`] trait, its [`coroutine::MboxYield`] and
-//! [`coroutine::MboxReply`] vocabulary and the [`mbox_try!`] macro, and
-//! [`path`] the filesystem and logical path types. The optional
-//! [`client`] module (`client` feature) is the std driver,
-//! [`client::MboxClient`].
+//! Shared across them, [`coroutine`] holds the [`coroutine::Mbox`]
+//! vocabulary and the [`coroutine::MboxWriteIo`] capability, and [`path`]
+//! the filesystem and logical path types.
+//!
+//! ## Requests
+//!
+//! Files go through io-fs's filesystem group ([`io_fs`]), one path
+//! per request: ranged reads and writes, truncation, metadata, renames.
+//! The locks are this crate's own group ([`lock::MboxLocks`]), and a
+//! writer waits between two attempts at a busy lock with io-time's
+//! [`TimeSleep`](io_time::TimeSleep). A writer asks io-time's
+//! [`TimeWall`](io_time::TimeWall), the time since the Unix epoch, where
+//! it uses it: to date a `From_` line, to name the temporary file of a
+//! rewrite, and at each attempt at a busy dotlock to judge its age.
+//!
+//! ## Commands
+//!
+//! [`client::MboxRun`] and [`client::MboxRunAsync`] (`client` feature)
+//! extend io-free's runners with every operation, by path or by mailbox
+//! name through a [`client::MboxSession`], failing with
+//! [`client::error::MboxClientError`]. The crate ships no client
+//! building its own host: an application names
+//! [`lock::host::MboxLockHost`] (`std` feature), io-fs-std's filesystem
+//! module with the locks beside it, as its filesystem module, and a time
+//! module such as io-time-std's.
 //!
 //! ## Memory
 //!
@@ -57,23 +77,24 @@
 //!
 //! ## Naming
 //!
-//! Public types follow the Domain-Target-Verb scheme
-//! ([`entry::get::MboxEntryGet`], [`index::sync::MboxIndexSync`]) with
+//! Public items follow the Domain-Target-Verb scheme
+//! ([`entry::get::mbox_entry_get`], [`index::sync::mbox_index_sync`]) with
 //! Error, Options and Output companions.
 //!
 //! ## Features
 //!
 //! The coroutines are always present and need no feature. `client` adds
-//! the std driver, `parser` pulls in mail-parser to expose
-//! [`entry::MboxFullEntry::parsed`], and `serde` derives serde for the
-//! index and its entries, so a caller can persist them.
+//! the commands, `std` the lock host over io-fs-std, `serde` derives
+//! serde for the index and its entries, so a caller can persist them, and
+//! `pim` binds io-pim's contract ([`pim::MboxPimConfig`]).
 
 #[macro_use]
 extern crate alloc;
-#[cfg(feature = "client")]
+#[cfg(feature = "std")]
 extern crate std;
 
 #[cfg(feature = "client")]
+#[cfg_attr(docsrs, doc(cfg(feature = "client")))]
 pub mod client;
 pub mod coroutine;
 pub mod entry;
@@ -85,6 +106,9 @@ pub mod index;
 pub mod lock;
 pub mod mbox;
 pub mod path;
+#[cfg(feature = "pim")]
+#[cfg_attr(docsrs, doc(cfg(feature = "pim")))]
+pub mod pim;
 pub mod range;
 pub mod scan;
 pub mod store;

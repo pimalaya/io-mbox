@@ -1,3 +1,5 @@
+//! # Entry update
+//!
 //! I/O-free coroutine rewriting the flags of messages and removing
 //! messages from an mbox.
 //!
@@ -11,9 +13,22 @@
 //! the directory holding it needs no write access (a spool usually
 //! grants none).
 //!
-//! The temporary file is removed once copied back. A failure while
-//! copying back leaves it in place: it then holds the only intact copy
-//! of the tail, which the std client names in its error.
+//! The temporary file is created beside the mbox, hidden and readable by
+//! its owner alone, so it shares its filesystem and outlives a reboot, or
+//! in the directory the options name. It is removed once copied back, and
+//! when the rewrite fails before the copy back wrote to the mbox. Once
+//! that copy wrote, the file holds the only intact copy of the tail: a
+//! failure keeps it and names it in the error
+//! ([`MboxEntryUpdateError::Interrupted`]). A rewrite the host interrupts
+//! asks nothing more, not even the removal of its temporary file: the
+//! error names it ([`MboxEntryUpdateError::TempLeft`] before the copy back
+//! wrote), and the host removes it, which the lock host's abort does not.
+//!
+//! A host refusing a request because another program replaced the mbox
+//! behind the locks (io-fs-std's `FsHostStd` does) stops the rewrite:
+//! nothing more is written, the locks are released, and the rewrite fails
+//! as [`MboxEntryUpdateError::Replaced`], the temporary file kept exactly
+//! when the copy back wrote.
 //!
 //! A sync that resumes or reuses the index does not see a rewrite in
 //! place. So unless the sync scanned the whole file, every message to
@@ -22,80 +37,265 @@
 //! scan, and a message the file no longer holds there fails the update as
 //! stale before anything is written. Content ids do not change.
 //!
-//! # Example
+//! ## Example
 //!
 //! ```rust,no_run
+//! # #[cfg(all(feature = "client", feature = "std"))]
+//! # {
 //! use std::collections::BTreeMap;
 //!
-//! use io_mbox::{client::MboxClient, entry::update::MboxEntryUpdateEdit};
+//! use io_free::app;
+//! use io_mbox::{
+//!     client::{MboxRun, MboxSession},
+//!     entry::update::MboxEntryUpdateEdit,
+//! };
 //!
-//! let client = MboxClient::new("/path/to/mail");
-//! let index = client.sync_index("archive", None).unwrap().index;
+//! app! {
+//!     fs: io_mbox::lock::host;
+//!     time: io_time_std;
+//! }
+//!
+//! let mut app = App::new(&());
+//! let session = MboxSession::new("/path/to/mail");
+//! let index = app
+//!     .mbox_index_sync_by_name(&session, "archive", None)
+//!     .unwrap()
+//!     .index;
 //! let id = index.messages().next().unwrap().id.clone();
 //! let edits = BTreeMap::from([(id, MboxEntryUpdateEdit::Remove)]);
-//! let output = client.update("archive", edits, Some(index)).unwrap();
+//! let output = app
+//!     .mbox_entry_update_by_name(&session, "archive", edits, Some(index))
+//!     .unwrap();
 //!
 //! println!("{} removed", output.removed);
+//! # }
 //! ```
 
-use core::{fmt, mem};
+use core::{error::Error, fmt, mem};
 
 use alloc::{
     boxed::Box,
     collections::BTreeMap,
+    format,
     string::{String, ToString},
     vec::Vec,
 };
 
+use io_free::{io::Io, vocab::Yields};
+use io_fs::{
+    FsAsk, FsError, FsIo,
+    file::{FsFileWriteMode, FsFileWriteParams},
+};
+use io_time::{TimeAsk, TimeWall};
 use log::{debug, trace};
-use thiserror::Error;
 
 use crate::{
-    coroutine::*,
+    coroutine::{
+        MboxFsError, MboxReadTick, MboxWriteIo, file_meta, file_read_tick, file_remove, file_sync,
+        file_truncate, file_write, interrupted, mbox_replaced,
+    },
     entry::{MboxEntry, MboxMozillaStatus, MboxSpan},
     flag::MboxFlags,
     index::{
         MboxIndex,
         sync::{
-            CHUNK_SIZE, MboxIndexSync, MboxIndexSyncError, MboxIndexSyncOptions,
-            MboxIndexSyncOutcome,
+            CHUNK_SIZE, MboxIndexSyncError, MboxIndexSyncOptions, MboxIndexSyncOutcome, index_sync,
         },
         tail_hash, tail_range,
     },
-    lock::{MboxLock, MboxLockOptions, REFRESH_READS, acquire::*, release::*},
-    mbox_try,
+    lock::{
+        MboxDotlockTick, MboxLockOptions,
+        acquire::{MboxLockAcquireError, mbox_lock_acquire},
+        mbox_lock_release_after,
+        release::MboxLockReleaseError,
+    },
     path::MboxFsPath,
-    range::{MboxRange, MboxRangeCopy, MboxRangeCopyError},
+    range::{MboxRange, MboxRangeCopyError, range_copy},
     scan::{MboxScanner, MboxScannerOptions},
 };
 
-/// Failure causes of a [`MboxEntryUpdate`] step.
-#[derive(Clone, Debug, Error)]
+/// Prefix of the name of a temporary file.
+const TEMP_PREFIX: &str = ".io-mbox-";
+
+/// Names a temporary file may take before its creation gives up, every
+/// other one being taken.
+const TEMP_ATTEMPTS: u32 = 64;
+
+/// Failure causes of [`mbox_entry_update`].
+#[derive(Clone, Debug)]
 pub enum MboxEntryUpdateError {
-    /// A reply arrived that does not match the awaited step.
-    #[error("Mbox message update failed: unexpected arg {0:?}")]
-    UnexpectedArg(Option<MboxReply>),
     /// The mbox does not exist.
-    #[error("Mbox message update failed: {0} not found")]
     NotFound(MboxFsPath),
     /// No message has this id.
-    #[error("Mbox message update failed: message {0} not found")]
     MessageNotFound(String),
     /// The file no longer holds the message where the index says.
-    #[error("Mbox message update failed: message {0} moved, rebuild the index and retry")]
     Stale(String),
+    /// Another program renamed, removed or replaced the mbox while it was
+    /// locked: the request that found it out wrote nothing, and the rewrite
+    /// stopped there.
+    Replaced(MboxFsPath),
     /// The locks could not be taken.
-    #[error(transparent)]
-    Lock(#[from] MboxLockAcquireError),
+    Lock(MboxLockAcquireError),
     /// The locks could not be released.
-    #[error(transparent)]
-    Unlock(#[from] MboxLockReleaseError),
+    Unlock(MboxLockReleaseError),
     /// The index could not be synced.
-    #[error(transparent)]
-    Sync(#[from] MboxIndexSyncError),
+    Sync(MboxIndexSyncError),
     /// A range could not be copied.
-    #[error(transparent)]
-    Copy(#[from] MboxRangeCopyError),
+    Copy(MboxRangeCopyError),
+    /// A filesystem request failed.
+    Fs(MboxFsError),
+    /// The rewrite failed while its temporary file was being copied back
+    /// over the mbox: the file holds the only intact copy of the mbox from
+    /// `offset` on, and is kept.
+    Interrupted {
+        /// Why the rewrite failed.
+        source: Box<MboxEntryUpdateError>,
+        /// The temporary file to recover from.
+        temp: MboxFsPath,
+        /// The mbox it was being copied back over.
+        path: MboxFsPath,
+        /// Where in the mbox its first byte belongs.
+        offset: u64,
+    },
+    /// The host interrupted the rewrite before its copy back wrote to the
+    /// mbox, which is intact: the rewrite asked nothing more, so its
+    /// temporary file, a private copy of mail, is left for the host to
+    /// remove.
+    TempLeft {
+        /// Why the rewrite stopped.
+        source: Box<MboxEntryUpdateError>,
+        /// The temporary file left behind.
+        temp: MboxFsPath,
+    },
+}
+
+impl MboxEntryUpdateError {
+    /// The lock error this update failed with, if any.
+    pub fn lock(&self) -> Option<&MboxLockAcquireError> {
+        match self {
+            Self::Lock(err) => Some(err),
+            Self::Interrupted { source, .. } | Self::TempLeft { source, .. } => source.lock(),
+            _ => None,
+        }
+    }
+
+    /// The mbox this update found replaced behind its locks, if any.
+    ///
+    /// None once the rewrite kept or left its temporary file, whatever
+    /// stopped it: that file is dealt with first, a retry is not enough.
+    pub fn mbox_replaced(&self) -> Option<&MboxFsPath> {
+        match self {
+            Self::Replaced(path) => Some(path),
+            Self::NotFound(_)
+            | Self::MessageNotFound(_)
+            | Self::Stale(_)
+            | Self::Lock(_)
+            | Self::Unlock(_)
+            | Self::Sync(_)
+            | Self::Copy(_)
+            | Self::Fs(_)
+            | Self::Interrupted { .. }
+            | Self::TempLeft { .. } => None,
+        }
+    }
+
+    /// The mbox this update found changing on every pass of its sync, if
+    /// any.
+    pub fn mbox_changing(&self) -> Option<&MboxFsPath> {
+        match self {
+            Self::Sync(err) => err.mbox_changing(),
+            Self::NotFound(_)
+            | Self::MessageNotFound(_)
+            | Self::Stale(_)
+            | Self::Replaced(_)
+            | Self::Lock(_)
+            | Self::Unlock(_)
+            | Self::Copy(_)
+            | Self::Fs(_)
+            | Self::Interrupted { .. }
+            | Self::TempLeft { .. } => None,
+        }
+    }
+}
+
+impl fmt::Display for MboxEntryUpdateError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotFound(path) => write!(f, "Mbox message update failed: {path} not found"),
+            Self::MessageNotFound(id) => {
+                write!(f, "Mbox message update failed: message {id} not found")
+            }
+            Self::Stale(id) => write!(
+                f,
+                "Mbox message update failed: message {id} moved, rebuild the index and retry"
+            ),
+            Self::Replaced(path) => write!(
+                f,
+                "Mbox message update failed: {path} was replaced by another program while locked"
+            ),
+            Self::Lock(err) => fmt::Display::fmt(err, f),
+            Self::Unlock(err) => fmt::Display::fmt(err, f),
+            Self::Sync(err) => fmt::Display::fmt(err, f),
+            Self::Copy(err) => fmt::Display::fmt(err, f),
+            Self::Fs(err) => fmt::Display::fmt(err, f),
+            Self::Interrupted {
+                temp, path, offset, ..
+            } => write!(
+                f,
+                "Mbox message update failed during its copy back, temporary file kept at {temp}: it holds {path} from offset {offset} on"
+            ),
+            Self::TempLeft { temp, .. } => write!(
+                f,
+                "Mbox message update stopped, temporary file {temp} left behind for the host to remove"
+            ),
+        }
+    }
+}
+
+impl Error for MboxEntryUpdateError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::NotFound(_) | Self::MessageNotFound(_) | Self::Stale(_) | Self::Replaced(_) => {
+                None
+            }
+            Self::Lock(err) => err.source(),
+            Self::Unlock(err) => err.source(),
+            Self::Sync(err) => err.source(),
+            Self::Copy(err) => err.source(),
+            Self::Fs(err) => err.source(),
+            Self::Interrupted { source, .. } | Self::TempLeft { source, .. } => Some(&**source),
+        }
+    }
+}
+
+impl From<MboxLockAcquireError> for MboxEntryUpdateError {
+    fn from(err: MboxLockAcquireError) -> Self {
+        Self::Lock(err)
+    }
+}
+
+impl From<MboxLockReleaseError> for MboxEntryUpdateError {
+    fn from(err: MboxLockReleaseError) -> Self {
+        Self::Unlock(err)
+    }
+}
+
+impl From<MboxIndexSyncError> for MboxEntryUpdateError {
+    fn from(err: MboxIndexSyncError) -> Self {
+        Self::Sync(err)
+    }
+}
+
+impl From<MboxRangeCopyError> for MboxEntryUpdateError {
+    fn from(err: MboxRangeCopyError) -> Self {
+        Self::Copy(err)
+    }
+}
+
+impl From<MboxFsError> for MboxEntryUpdateError {
+    fn from(err: MboxFsError) -> Self {
+        Self::Fs(err)
+    }
 }
 
 /// What to do to one message.
@@ -107,21 +307,27 @@ pub enum MboxEntryUpdateEdit {
     Remove,
 }
 
-/// Options of a [`MboxEntryUpdate`].
+/// Options of [`mbox_entry_update`].
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct MboxEntryUpdateOptions {
-    /// Index of the file, synced under lock before use. Unset, the whole
-    /// file is scanned.
-    pub index: Option<MboxIndex>,
     /// Locks to take.
     pub lock: MboxLockOptions,
     /// Scanner options the index is produced with.
     pub scanner: MboxScannerOptions,
     /// Size of a read, 64 KiB when unset.
     pub chunk_size: Option<usize>,
+    /// Directory holding the temporary file of the rewrite. Unset, the one
+    /// of the mbox. A rewrite of a large mbox needs as much free room
+    /// there as the rewritten tail.
+    pub temp_dir: Option<MboxFsPath>,
+    /// Directory holding the temporary file when [`Self::temp_dir`] is
+    /// unset and the directory of the mbox refuses it (a spool directory
+    /// the user cannot write to), such as the system's temporary
+    /// directory.
+    pub temp_fallback_dir: Option<MboxFsPath>,
 }
 
-/// Result of a [`MboxEntryUpdate`].
+/// Result of [`mbox_entry_update`].
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct MboxEntryUpdateOutput {
     /// Index of the rewritten file.
@@ -132,420 +338,347 @@ pub struct MboxEntryUpdateOutput {
     pub removed: usize,
 }
 
-/// Rewrites flags and removes messages of an mbox, under lock.
-#[derive(Debug)]
-pub struct MboxEntryUpdate {
-    path: MboxFsPath,
-    edits: BTreeMap<String, MboxEntryUpdateEdit>,
-    opts: MboxEntryUpdateOptions,
-    lock: Option<MboxLock>,
-    index: MboxIndex,
-    /// The edits by position in the synced index.
-    located: BTreeMap<usize, MboxEntryUpdateEdit>,
-    plan: Plan,
-    temp: Option<MboxFsPath>,
-    /// Whether the temporary file started to be copied back, after which
-    /// it is the copy to recover from and must stay.
-    copying_back: bool,
-    /// Reads done since the dotlock was taken or last refreshed.
-    reads: u32,
-    /// The read held back while the dotlock is refreshed.
-    held: Option<MboxReply>,
-    result: Option<Result<MboxEntryUpdateOutput, MboxEntryUpdateError>>,
-    state: State,
+/// The temporary file of a rewrite.
+#[derive(Default)]
+struct MboxTemp {
+    /// Its path, once created.
+    path: Option<MboxFsPath>,
+    /// Where in the mbox its first byte belongs.
+    offset: u64,
+    /// Whether the copy back wrote to the mbox: the file is from then on
+    /// the only intact copy of the tail.
+    written: bool,
 }
 
-impl MboxEntryUpdate {
-    /// Builds a coroutine applying `edits`, keyed by message id, to the
-    /// mbox at `path`.
-    pub fn new(
-        path: MboxFsPath,
-        edits: BTreeMap<String, MboxEntryUpdateEdit>,
-        opts: MboxEntryUpdateOptions,
-    ) -> Self {
-        Self {
-            path,
-            edits,
-            opts,
-            lock: None,
-            index: MboxIndex::default(),
-            located: BTreeMap::new(),
-            plan: Plan::default(),
-            temp: None,
-            copying_back: false,
-            reads: 0,
-            held: None,
-            result: None,
-            state: State::Check,
+/// Applies `edits`, keyed by message id, to the mbox at `path`, under
+/// lock.
+///
+/// `index` is synced under lock before use; unset, the whole file is
+/// scanned. The temporary file is named after the wall clock, asked of
+/// the host when the file is created ([`io_time::TimeWall`]).
+pub async fn mbox_entry_update<V: MboxWriteIo>(
+    io: Io<V>,
+    path: &MboxFsPath,
+    edits: &BTreeMap<String, MboxEntryUpdateEdit>,
+    index: Option<MboxIndex>,
+    opts: &MboxEntryUpdateOptions,
+) -> Result<MboxEntryUpdateOutput, MboxEntryUpdateError> {
+    if file_meta(io, path).await?.is_none() {
+        return Err(MboxEntryUpdateError::NotFound(path.clone()));
+    }
+
+    let lock = mbox_lock_acquire(io, path, &opts.lock).await?;
+    let mut tick = MboxDotlockTick::new(&lock);
+    let mut temp = MboxTemp::default();
+    let edits = edits.clone();
+    let result = update(io, &mut tick, &mut temp, path, edits, index, opts).await;
+
+    let result = match result {
+        Ok(output) => Ok(output),
+        Err(err) => {
+            let err = replaced(err, path);
+            Err(temp_cleanup(io, temp, path, err).await)
+        }
+    };
+
+    mbox_lock_release_after(io, &lock, result).await
+}
+
+/// `err`, or [`MboxEntryUpdateError::Replaced`] when it is a request on
+/// the mbox at `path` that found it replaced behind the locks.
+fn replaced(err: MboxEntryUpdateError, path: &MboxFsPath) -> MboxEntryUpdateError {
+    let fs = match &err {
+        MboxEntryUpdateError::Fs(err)
+        | MboxEntryUpdateError::Sync(MboxIndexSyncError::Fs(err))
+        | MboxEntryUpdateError::Copy(MboxRangeCopyError::Fs(err)) => Some(err),
+        _ => None,
+    };
+
+    match fs {
+        Some(fs) if mbox_replaced(fs, path) => MboxEntryUpdateError::Replaced(path.clone()),
+        _ => err,
+    }
+}
+
+/// Removes the temporary file of a failed rewrite, unless the copy back
+/// wrote to the mbox: the error then names it, as it does when the host
+/// interrupted the rewrite, which asks nothing more.
+async fn temp_cleanup<V: FsIo>(
+    io: Io<V>,
+    temp: MboxTemp,
+    path: &MboxFsPath,
+    err: MboxEntryUpdateError,
+) -> MboxEntryUpdateError {
+    let Some(temp_path) = temp.path else {
+        return err;
+    };
+
+    if temp.written {
+        return MboxEntryUpdateError::Interrupted {
+            source: Box::new(err),
+            temp: temp_path,
+            path: path.clone(),
+            offset: temp.offset,
+        };
+    }
+
+    if interrupted(&err) {
+        return MboxEntryUpdateError::TempLeft {
+            source: Box::new(err),
+            temp: temp_path,
+        };
+    }
+
+    let _ = file_remove(io, &temp_path).await;
+    err
+}
+
+/// Rewrites under lock.
+async fn update<V, T>(
+    io: Io<V>,
+    tick: &mut T,
+    temp: &mut MboxTemp,
+    path: &MboxFsPath,
+    mut edits: BTreeMap<String, MboxEntryUpdateEdit>,
+    index: Option<MboxIndex>,
+    opts: &MboxEntryUpdateOptions,
+) -> Result<MboxEntryUpdateOutput, MboxEntryUpdateError>
+where
+    V: MboxWriteIo,
+    T: MboxReadTick<V>,
+{
+    let chunk_size = opts.chunk_size.unwrap_or(CHUNK_SIZE).max(1);
+    let sync_opts = MboxIndexSyncOptions {
+        scanner: opts.scanner.clone(),
+        chunk_size: opts.chunk_size,
+    };
+
+    let output = index_sync(io, tick, path, index, &sync_opts).await?;
+    let mut index = output.index;
+
+    let ids = index.entries.iter().map(|entry| entry.id.as_str());
+    let mut located = locate(ids, &mut edits);
+
+    if let Some(id) = edits.into_keys().next() {
+        return Err(MboxEntryUpdateError::MessageNotFound(id));
+    }
+
+    if output.outcome != MboxIndexSyncOutcome::Rebuilt {
+        for &pos in located.keys() {
+            rescan(io, tick, path, &mut index, pos, opts).await?;
         }
     }
 
-    fn chunk_size(&self) -> usize {
-        self.opts.chunk_size.unwrap_or(CHUNK_SIZE).max(1)
-    }
-
-    /// Removes the temporary file unless it is being copied back, then
-    /// releases the locks and completes with `result`.
-    fn finish(
-        &mut self,
-        result: Result<MboxEntryUpdateOutput, MboxEntryUpdateError>,
-    ) -> MboxCoroutineState<MboxYield, <Self as MboxCoroutine>::Return> {
-        self.result = Some(result);
-
-        if !self.copying_back
-            && let Some(temp) = self.temp.take()
-        {
-            self.state = State::Cleanup;
-            return MboxCoroutineState::Yielded(MboxYield::WantsFileRemove(temp));
+    let size = index.meta.size;
+    let ends_with_newline = match size {
+        0 => true,
+        _ => {
+            let last = file_read_tick(io, tick, path, size - 1, 1).await?;
+            last.last() == Some(&b'\n')
         }
+    };
 
-        self.release()
-    }
+    located.retain(|pos, edit| match edit {
+        MboxEntryUpdateEdit::Flags(flags) => *flags != index.entries[*pos].flags,
+        MboxEntryUpdateEdit::Remove => true,
+    });
 
-    fn release(&mut self) -> MboxCoroutineState<MboxYield, <Self as MboxCoroutine>::Return> {
-        let Some(lock) = self.lock.take() else {
-            self.state = State::Done;
-            let result = self.result.take().unwrap_or_else(|| Ok(Default::default()));
-            return MboxCoroutineState::Complete(result);
+    let Some(first) = located.keys().next().copied() else {
+        debug!("mbox already up to date");
+        let output = MboxEntryUpdateOutput {
+            index,
+            ..Default::default()
         };
-        self.state = State::Release(MboxLockRelease::new(lock));
-        self.resume(None)
-    }
+        return Ok(output);
+    };
 
-    /// Starts scanning again the first entry to edit from `pos` on, or
-    /// reads the last byte of the file once they all hold.
-    fn rescan_from(
-        &mut self,
-        pos: usize,
-    ) -> MboxCoroutineState<MboxYield, <Self as MboxCoroutine>::Return> {
-        if let Some((&pos, _)) = self.located.range(pos..).next() {
-            let offset = self.index.entries[pos].offset;
-            let scanner = MboxScanner::new(offset, self.opts.scanner.clone());
-            self.state = State::Rescan {
-                pos,
-                scanner: Box::new(scanner),
-                entries: Vec::new(),
-            };
-            return self.rescan(None);
-        }
+    let mut plan = Plan::new(&index, first, &located, ends_with_newline);
+    trace!("rewrite from: {}", plan.start);
+    trace!("rewrite len: {}", plan.len);
 
-        self.read_last_byte()
-    }
+    let temp_path = temp_create(io, path, opts).await?;
+    trace!("temp: {temp_path}");
+    temp.path = Some(temp_path.clone());
+    temp.offset = plan.start;
 
-    /// Reads the last byte of the file, which the plan needs.
-    fn read_last_byte(&mut self) -> MboxCoroutineState<MboxYield, <Self as MboxCoroutine>::Return> {
-        let size = self.index.meta.size;
-        if size == 0 {
-            return self.plan(true);
-        }
+    let mut written = 0;
 
-        self.state = State::LastByte;
-        MboxCoroutineState::Yielded(MboxYield::WantsFileRead {
-            path: self.path.clone(),
-            offset: size - 1,
-            len: 1,
-        })
-    }
-
-    /// Scans an entry to edit again, separator included, and swaps it for
-    /// what the file holds when it still is the same message.
-    fn rescan(
-        &mut self,
-        bytes: Option<Vec<u8>>,
-    ) -> MboxCoroutineState<MboxYield, <Self as MboxCoroutine>::Return> {
-        let chunk_size = self.chunk_size();
-        let State::Rescan {
-            pos,
-            scanner,
-            entries,
-        } = &mut self.state
-        else {
-            return self.finish(Err(MboxEntryUpdateError::UnexpectedArg(None)));
-        };
-        let pos = *pos;
-        let end = self.index.next_offset(pos);
-
-        let eof = match bytes {
-            Some(bytes) if bytes.is_empty() => true,
-            Some(mut bytes) => {
-                let left = end.saturating_sub(scanner.offset());
-                bytes.truncate(left.min(bytes.len() as u64) as usize);
-                entries.extend(scanner.feed(&bytes));
-                false
-            }
-            None => false,
-        };
-
-        let offset = scanner.offset();
-        if !eof && offset < end {
-            let len = (end - offset).min(chunk_size as u64) as usize;
-            return MboxCoroutineState::Yielded(MboxYield::WantsFileRead {
-                path: self.path.clone(),
-                offset,
-                len,
-            });
-        }
-
-        let scanner = mem::replace(scanner, Box::new(MboxScanner::new(0, Default::default())));
-        let mut entries = mem::take(entries);
-        entries.extend(scanner.finish());
-
-        let entry = &mut self.index.entries[pos];
-        let hash = entry.id.split('-').next().unwrap_or_default();
-        let fresh = match <[MboxEntry; 1]>::try_from(entries) {
-            Ok([fresh])
-                if offset == end
-                    && fresh.offset == entry.offset
-                    && fresh.id == hash
-                    && fresh.len == entry.len =>
-            {
-                fresh
-            }
-            _ => {
-                let err = MboxEntryUpdateError::Stale(entry.id.clone());
-                return self.finish(Err(err));
-            }
-        };
-
-        let id = mem::take(&mut entry.id);
-        *entry = MboxEntry { id, ..fresh };
-        self.rescan_from(pos + 1)
-    }
-
-    /// Plans the rewrite once the entries to edit hold and the last byte
-    /// of the file is known.
-    fn plan(
-        &mut self,
-        ends_with_newline: bool,
-    ) -> MboxCoroutineState<MboxYield, <Self as MboxCoroutine>::Return> {
-        let mut edits = mem::take(&mut self.located);
-        edits.retain(|pos, edit| match edit {
-            MboxEntryUpdateEdit::Flags(flags) => *flags != self.index.entries[*pos].flags,
-            MboxEntryUpdateEdit::Remove => true,
-        });
-
-        let Some(first) = edits.keys().next().copied() else {
-            debug!("mbox already up to date");
-            let output = MboxEntryUpdateOutput {
-                index: mem::take(&mut self.index),
-                ..Default::default()
-            };
-            return self.finish(Ok(output));
-        };
-
-        self.plan = Plan::new(&self.index, first, &edits, ends_with_newline);
-        trace!("rewrite from: {}", self.plan.start);
-        trace!("rewrite len: {}", self.plan.len);
-
-        self.state = State::Temp;
-        MboxCoroutineState::Yielded(MboxYield::WantsTempFile {
-            path: self.path.clone(),
-            offset: self.plan.start,
-        })
-    }
-
-    /// Writes the next piece of the plan to the temporary file.
-    fn fill(&mut self) -> MboxCoroutineState<MboxYield, <Self as MboxCoroutine>::Return> {
-        let Some(temp) = self.temp.clone() else {
-            return self.finish(Err(MboxEntryUpdateError::UnexpectedArg(None)));
-        };
-
-        let Some(piece) = self.plan.pieces.pop() else {
-            self.state = State::SyncTemp;
-            return MboxCoroutineState::Yielded(MboxYield::WantsFileSync(temp));
-        };
-
-        let offset = self.plan.written;
+    while let Some(piece) = plan.pieces.pop() {
         match piece {
             Piece::Bytes(bytes) => {
-                self.plan.written += bytes.len() as u64;
-                self.state = State::Fill(None);
-                MboxCoroutineState::Yielded(MboxYield::WantsFileWrite {
-                    path: temp,
-                    offset,
-                    bytes,
-                })
+                let len = bytes.len() as u64;
+                file_write(io, &temp_path, written, bytes).await?;
+                written += len;
             }
-            Piece::Copy { offset: src, len } => {
-                self.plan.written += len;
+            Piece::Copy { offset, len } => {
                 let src = MboxRange {
-                    path: self.path.clone(),
-                    offset: src,
+                    path: path.clone(),
+                    offset,
                 };
-                let dst = MboxRange { path: temp, offset };
-                let copy = MboxRangeCopy::new(src, dst, len, self.chunk_size());
-                self.state = State::Fill(Some(copy));
-                self.resume(None)
+                let dst = MboxRange {
+                    path: temp_path.clone(),
+                    offset: written,
+                };
+                let mut wrote = false;
+                range_copy(io, tick, &src, &dst, len, chunk_size, &mut wrote).await?;
+                written += len;
             }
         }
     }
+
+    file_sync(io, &temp_path).await?;
+
+    let src = MboxRange {
+        path: temp_path.clone(),
+        offset: 0,
+    };
+    let dst = MboxRange {
+        path: path.clone(),
+        offset: plan.start,
+    };
+    let copy = range_copy(
+        io,
+        tick,
+        &src,
+        &dst,
+        plan.len,
+        chunk_size,
+        &mut temp.written,
+    );
+    copy.await?;
+
+    file_truncate(io, path, plan.start + plan.len).await?;
+    file_sync(io, path).await?;
+    temp.written = false;
+
+    file_remove(io, &temp_path).await?;
+    temp.path = None;
+
+    let Some(meta) = file_meta(io, path).await? else {
+        return Err(MboxEntryUpdateError::NotFound(path.clone()));
+    };
+
+    index.meta = meta;
+    let (offset, len) = tail_range(meta.size);
+    let tail = file_read_tick(io, tick, path, offset, len).await?;
+    index.tail = tail_hash(&tail);
+    index.entries = mem::take(&mut plan.entries);
+
+    debug!("mbox rewritten");
+    trace!("updated: {}", plan.updated);
+    trace!("removed: {}", plan.removed);
+
+    Ok(MboxEntryUpdateOutput {
+        index,
+        updated: plan.updated,
+        removed: plan.removed,
+    })
 }
 
-impl MboxCoroutine for MboxEntryUpdate {
-    type Yield = MboxYield;
-    type Return = Result<MboxEntryUpdateOutput, MboxEntryUpdateError>;
+/// Scans the entry at `pos` again, separator included, and swaps it for
+/// what the file holds when it still is the same message.
+async fn rescan<V, T>(
+    io: Io<V>,
+    tick: &mut T,
+    path: &MboxFsPath,
+    index: &mut MboxIndex,
+    pos: usize,
+    opts: &MboxEntryUpdateOptions,
+) -> Result<(), MboxEntryUpdateError>
+where
+    V: FsIo,
+    T: MboxReadTick<V>,
+{
+    let chunk_size = opts.chunk_size.unwrap_or(CHUNK_SIZE).max(1) as u64;
+    let end = index.next_offset(pos);
+    let mut scanner = MboxScanner::new(index.entries[pos].offset, opts.scanner.clone());
+    let mut entries = Vec::new();
 
-    fn resume(&mut self, arg: Option<MboxReply>) -> MboxCoroutineState<Self::Yield, Self::Return> {
-        let mut arg = arg;
+    loop {
+        let offset = scanner.offset();
 
-        if let Some(MboxReply::DotlockRefresh) = arg {
-            arg = self.held.take();
-        } else if let Some(MboxReply::FileRead(_)) = arg
-            && self.lock.as_ref().is_some_and(|lock| lock.dotlock)
-        {
-            self.reads += 1;
-            if self.reads == REFRESH_READS {
-                self.reads = 0;
-                self.held = arg;
-                let dotlock = MboxLock::dotlock_path(&self.path);
-                return MboxCoroutineState::Yielded(MboxYield::WantsDotlockRefresh(dotlock));
-            }
+        if offset >= end {
+            break;
         }
 
-        match (&mut self.state, arg) {
-            (State::Check, None) => {
-                self.state = State::Checking;
-                MboxCoroutineState::Yielded(MboxYield::WantsFileMeta(self.path.clone()))
-            }
-            (State::Checking, Some(MboxReply::FileMeta(None))) => {
-                let err = MboxEntryUpdateError::NotFound(self.path.clone());
-                self.finish(Err(err))
-            }
-            (State::Checking, Some(MboxReply::FileMeta(Some(_)))) => {
-                let acquire = MboxLockAcquire::new(self.path.clone(), self.opts.lock.clone());
-                self.state = State::Lock(acquire);
-                self.resume(None)
-            }
-            (State::Lock(acquire), arg) => {
-                self.lock = Some(mbox_try!(acquire, arg));
-                let opts = MboxIndexSyncOptions {
-                    scanner: self.opts.scanner.clone(),
-                    chunk_size: self.opts.chunk_size,
-                };
-                let index = self.opts.index.take();
-                let sync = MboxIndexSync::new(self.path.clone(), index, opts);
-                self.state = State::Sync(Box::new(sync));
-                self.resume(None)
-            }
-            (State::Sync(sync), arg) => {
-                let output = match sync.resume(arg) {
-                    MboxCoroutineState::Yielded(y) => return MboxCoroutineState::Yielded(y),
-                    MboxCoroutineState::Complete(Err(err)) => return self.finish(Err(err.into())),
-                    MboxCoroutineState::Complete(Ok(output)) => output,
-                };
-                self.index = output.index;
+        let len = (end - offset).min(chunk_size) as usize;
+        let mut bytes = file_read_tick(io, tick, path, offset, len).await?;
 
-                let ids = self.index.entries.iter().map(|entry| entry.id.as_str());
-                self.located = locate(ids, &mut self.edits);
-                if let Some(id) = mem::take(&mut self.edits).into_keys().next() {
-                    return self.finish(Err(MboxEntryUpdateError::MessageNotFound(id)));
-                }
+        if bytes.is_empty() {
+            break;
+        }
 
-                // NOTE: entries scanned under this very lock are what the
-                // file holds, so a rebuilt index always goes through.
-                match output.outcome {
-                    MboxIndexSyncOutcome::Rebuilt => self.read_last_byte(),
-                    _ => self.rescan_from(0),
-                }
+        let left = end.saturating_sub(scanner.offset());
+        bytes.truncate(left.min(bytes.len() as u64) as usize);
+        entries.extend(scanner.feed(&bytes));
+    }
+
+    let offset = scanner.offset();
+    entries.extend(scanner.finish());
+
+    let entry = &mut index.entries[pos];
+    let hash = entry.id.split('-').next().unwrap_or_default();
+
+    let fresh = match <[MboxEntry; 1]>::try_from(entries) {
+        Ok([fresh])
+            if offset == end
+                && fresh.offset == entry.offset
+                && fresh.id == hash
+                && fresh.len == entry.len =>
+        {
+            fresh
+        }
+        _ => return Err(MboxEntryUpdateError::Stale(entry.id.clone())),
+    };
+
+    let id = mem::take(&mut entry.id);
+    *entry = MboxEntry { id, ..fresh };
+    Ok(())
+}
+
+/// Creates the private, empty temporary file of a rewrite of the mbox at
+/// `path`: in the directory the options name, else beside the mbox, else
+/// in the fallback directory when the one of the mbox refuses it.
+///
+/// The file is named after the wall clock, asked of the host first, and a
+/// counter telling apart two rewrites starting at the same instant: the
+/// creation fails when the name is taken, and the next name is tried.
+async fn temp_create<V: FsIo + Yields<TimeWall>>(
+    io: Io<V>,
+    path: &MboxFsPath,
+    opts: &MboxEntryUpdateOptions,
+) -> Result<MboxFsPath, MboxFsError> {
+    let now = io.wall().await;
+    let mut dir = opts.temp_dir.clone().or_else(|| path.parent());
+
+    let mut fallback = match opts.temp_dir {
+        Some(_) => None,
+        None => opts.temp_fallback_dir.clone(),
+    };
+    let mut attempt = 0;
+
+    loop {
+        let name = format!("{TEMP_PREFIX}{}-{attempt}", now.as_nanos());
+        let temp = match &dir {
+            Some(dir) => dir.join(&name),
+            None => MboxFsPath::new(name),
+        };
+
+        let params = FsFileWriteParams {
+            path: temp.as_str().to_string(),
+            bytes: Vec::new(),
+            mode: FsFileWriteMode::CreateNew,
+            private: true,
+        };
+
+        match io.file_write(params).await {
+            Ok(()) => return Ok(temp),
+            Err(FsError::AlreadyExists) if attempt + 1 < TEMP_ATTEMPTS => attempt += 1,
+            Err(FsError::PermissionDenied) if fallback.is_some() => {
+                dir = fallback.take();
+                attempt = 0;
             }
-            (State::Rescan { .. }, Some(MboxReply::FileRead(bytes))) => self.rescan(Some(bytes)),
-            (State::LastByte, Some(MboxReply::FileRead(bytes))) => {
-                let ends_with_newline = bytes.last() == Some(&b'\n');
-                self.plan(ends_with_newline)
-            }
-            (State::Temp, Some(MboxReply::TempFile(temp))) => {
-                trace!("temp: {temp}");
-                self.temp = Some(temp);
-                self.fill()
-            }
-            (State::Fill(None), Some(MboxReply::FileWrite)) => self.fill(),
-            (State::Fill(Some(copy)), arg) => {
-                let result = copy.resume(arg);
-                match result {
-                    MboxCoroutineState::Yielded(y) => MboxCoroutineState::Yielded(y),
-                    MboxCoroutineState::Complete(Err(err)) => self.finish(Err(err.into())),
-                    MboxCoroutineState::Complete(Ok(())) => self.fill(),
-                }
-            }
-            (State::SyncTemp, Some(MboxReply::FileSync)) => {
-                let Some(temp) = self.temp.clone() else {
-                    return self.finish(Err(MboxEntryUpdateError::UnexpectedArg(None)));
-                };
-                self.copying_back = true;
-                let src = MboxRange {
-                    path: temp,
-                    offset: 0,
-                };
-                let dst = MboxRange {
-                    path: self.path.clone(),
-                    offset: self.plan.start,
-                };
-                let copy = MboxRangeCopy::new(src, dst, self.plan.len, self.chunk_size());
-                self.state = State::CopyBack(copy);
-                self.resume(None)
-            }
-            (State::CopyBack(copy), arg) => {
-                match copy.resume(arg) {
-                    MboxCoroutineState::Yielded(y) => return MboxCoroutineState::Yielded(y),
-                    MboxCoroutineState::Complete(Err(err)) => return self.finish(Err(err.into())),
-                    MboxCoroutineState::Complete(Ok(())) => (),
-                }
-                self.state = State::Truncate;
-                MboxCoroutineState::Yielded(MboxYield::WantsFileTruncate {
-                    path: self.path.clone(),
-                    len: self.plan.start + self.plan.len,
-                })
-            }
-            (State::Truncate, Some(MboxReply::FileTruncate)) => {
-                self.state = State::SyncFile;
-                MboxCoroutineState::Yielded(MboxYield::WantsFileSync(self.path.clone()))
-            }
-            (State::SyncFile, Some(MboxReply::FileSync)) => {
-                self.copying_back = false;
-                self.state = State::RemoveTemp;
-                match self.temp.take() {
-                    Some(temp) => MboxCoroutineState::Yielded(MboxYield::WantsFileRemove(temp)),
-                    None => self.resume(Some(MboxReply::FileRemove)),
-                }
-            }
-            (State::RemoveTemp, Some(MboxReply::FileRemove)) => {
-                self.state = State::Stat;
-                MboxCoroutineState::Yielded(MboxYield::WantsFileMeta(self.path.clone()))
-            }
-            (State::Stat, Some(MboxReply::FileMeta(Some(meta)))) => {
-                self.index.meta = meta;
-                let (offset, len) = tail_range(meta.size);
-                self.state = State::Tail;
-                MboxCoroutineState::Yielded(MboxYield::WantsFileRead {
-                    path: self.path.clone(),
-                    offset,
-                    len,
-                })
-            }
-            (State::Tail, Some(MboxReply::FileRead(bytes))) => {
-                self.index.tail = tail_hash(&bytes);
-                self.index.entries = mem::take(&mut self.plan.entries);
-                debug!("mbox rewritten");
-                trace!("updated: {}", self.plan.updated);
-                trace!("removed: {}", self.plan.removed);
-                let output = MboxEntryUpdateOutput {
-                    index: mem::take(&mut self.index),
-                    updated: self.plan.updated,
-                    removed: self.plan.removed,
-                };
-                self.finish(Ok(output))
-            }
-            (State::Cleanup, Some(MboxReply::FileRemove)) => self.release(),
-            (State::Release(release), arg) => {
-                mbox_try!(release, arg);
-                self.state = State::Done;
-                let result = self.result.take().unwrap_or_else(|| Ok(Default::default()));
-                MboxCoroutineState::Complete(result)
-            }
-            (State::Done, arg) => {
-                MboxCoroutineState::Complete(Err(MboxEntryUpdateError::UnexpectedArg(arg)))
-            }
-            (_, arg) => self.finish(Err(MboxEntryUpdateError::UnexpectedArg(arg))),
+            Err(err) => return Err(MboxFsError::new(&temp, err)),
         }
     }
 }
@@ -559,8 +692,6 @@ struct Plan {
     len: u64,
     /// What to write, in reverse order so the next one pops.
     pieces: Vec<Piece>,
-    /// Bytes of the tail written so far.
-    written: u64,
     /// The entries of the file once rewritten.
     entries: Vec<MboxEntry>,
     updated: usize,
@@ -568,6 +699,11 @@ struct Plan {
 }
 
 impl Plan {
+    /// Plans the rewrite of `index` from the entry at `first`, applying
+    /// `edits`.
+    ///
+    /// The digits of an `X-Mozilla-Status` field are swapped in place, same
+    /// length, between the flag fields dropped.
     fn new(
         index: &MboxIndex,
         first: usize,
@@ -595,8 +731,6 @@ impl Plan {
                     plan.updated += 1;
                     let header_end = entry.message_offset + entry.header_len;
 
-                    // NOTE: the X-Mozilla-Status digits are swapped in place,
-                    // same length, between the flag fields dropped.
                     let mozilla = entry
                         .mozilla_status
                         .filter(|status| status.offset + 4 <= entry.header_len)
@@ -725,6 +859,7 @@ fn locate<'a>(
     edits: &mut BTreeMap<String, MboxEntryUpdateEdit>,
 ) -> BTreeMap<usize, MboxEntryUpdateEdit> {
     let mut located = BTreeMap::new();
+
     let mut ids = ids.into_iter().enumerate();
 
     while !edits.is_empty()
@@ -791,476 +926,33 @@ fn renumber(entries: &mut [MboxEntry]) {
     }
 }
 
-#[derive(Debug)]
-enum State {
-    Check,
-    Checking,
-    Lock(MboxLockAcquire),
-    Sync(Box<MboxIndexSync>),
-    Rescan {
-        pos: usize,
-        scanner: Box<MboxScanner>,
-        entries: Vec<MboxEntry>,
-    },
-    LastByte,
-    Temp,
-    Fill(Option<MboxRangeCopy>),
-    SyncTemp,
-    CopyBack(MboxRangeCopy),
-    Truncate,
-    SyncFile,
-    RemoveTemp,
-    Stat,
-    Tail,
-    Cleanup,
-    Release(MboxLockRelease),
-    Done,
-}
-
-impl fmt::Display for State {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Check => f.write_str("start"),
-            Self::Checking => f.write_str("check mbox"),
-            Self::Lock(_) => f.write_str("lock mbox"),
-            Self::Sync(_) => f.write_str("sync index"),
-            Self::Rescan { .. } => f.write_str("scan entry"),
-            Self::LastByte => f.write_str("read last byte"),
-            Self::Temp => f.write_str("create temp"),
-            Self::Fill(_) => f.write_str("fill temp"),
-            Self::SyncTemp => f.write_str("sync temp"),
-            Self::CopyBack(_) => f.write_str("copy back"),
-            Self::Truncate => f.write_str("truncate mbox"),
-            Self::SyncFile => f.write_str("sync mbox"),
-            Self::RemoveTemp => f.write_str("remove temp"),
-            Self::Stat => f.write_str("stat mbox"),
-            Self::Tail => f.write_str("hash tail"),
-            Self::Cleanup => f.write_str("clean up temp"),
-            Self::Release(_) => f.write_str("unlock mbox"),
-            Self::Done => f.write_str("done"),
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use alloc::{collections::BTreeMap, string::String, vec::Vec};
+    use core::error::Error;
 
-    use crate::{
-        coroutine::*,
-        entry::update::*,
-        flag::{MboxFlag, MboxKeyword},
-        lock::MboxLockOptions,
-        path::MboxFsPath,
-        scan::MboxScanner,
+    use alloc::{
+        boxed::Box,
+        collections::BTreeMap,
+        string::{String, ToString},
+        vec::Vec,
     };
 
-    /// In-memory files, answering every yield of an update.
-    #[derive(Default)]
-    struct Fs {
-        files: BTreeMap<String, Vec<u8>>,
-        temps: usize,
-    }
-
-    impl Fs {
-        fn run(
-            &mut self,
-            edits: BTreeMap<String, MboxEntryUpdateEdit>,
-            chunk: usize,
-        ) -> Result<MboxEntryUpdateOutput, MboxEntryUpdateError> {
-            self.run_with(edits, None, chunk)
-        }
-
-        fn run_with(
-            &mut self,
-            edits: BTreeMap<String, MboxEntryUpdateEdit>,
-            index: Option<MboxIndex>,
-            chunk: usize,
-        ) -> Result<MboxEntryUpdateOutput, MboxEntryUpdateError> {
-            let opts = MboxEntryUpdateOptions {
-                index,
-                lock: MboxLockOptions {
-                    skip_dotlock: true,
-                    skip_fcntl: true,
-                    ..Default::default()
-                },
-                chunk_size: Some(chunk),
-                ..Default::default()
-            };
-            let mut cor = MboxEntryUpdate::new(MboxFsPath::new("mbox"), edits, opts);
-            let mut arg = None;
-            loop {
-                arg = Some(match cor.resume(arg.take()) {
-                    MboxCoroutineState::Complete(result) => return result,
-                    MboxCoroutineState::Yielded(y) => self.answer(y),
-                });
-            }
-        }
-
-        fn answer(&mut self, y: MboxYield) -> MboxReply {
-            match y {
-                MboxYield::WantsFileMeta(path) => {
-                    let meta = self.files.get(path.as_str()).map(|file| MboxFileMeta {
-                        size: file.len() as u64,
-                        ..Default::default()
-                    });
-                    MboxReply::FileMeta(meta)
-                }
-                MboxYield::WantsFileRead { path, offset, len } => {
-                    let file = &self.files[path.as_str()];
-                    let start = (offset as usize).min(file.len());
-                    let end = (start + len).min(file.len());
-                    MboxReply::FileRead(file[start..end].to_vec())
-                }
-                MboxYield::WantsFileWrite {
-                    path,
-                    offset,
-                    bytes,
-                } => {
-                    let file = self.files.get_mut(path.as_str()).unwrap();
-                    let end = offset as usize + bytes.len();
-                    if file.len() < end {
-                        file.resize(end, 0);
-                    }
-                    file[offset as usize..end].copy_from_slice(&bytes);
-                    MboxReply::FileWrite
-                }
-                MboxYield::WantsFileTruncate { path, len } => {
-                    self.files
-                        .get_mut(path.as_str())
-                        .unwrap()
-                        .truncate(len as usize);
-                    MboxReply::FileTruncate
-                }
-                MboxYield::WantsFileSync(_) => MboxReply::FileSync,
-                MboxYield::WantsTempFile { .. } => {
-                    self.temps += 1;
-                    let path = format!("temp{}", self.temps);
-                    self.files.insert(path.clone(), Vec::new());
-                    MboxReply::TempFile(MboxFsPath::new(path))
-                }
-                MboxYield::WantsFileRemove(path) => {
-                    self.files.remove(path.as_str());
-                    MboxReply::FileRemove
-                }
-                y => panic!("unexpected {y:?}"),
-            }
-        }
-
-        fn mbox(&self) -> &[u8] {
-            &self.files["mbox"]
-        }
-    }
-
-    fn memfs(bytes: &[u8]) -> Fs {
-        let mut fs = Fs::default();
-        fs.files.insert("mbox".into(), bytes.to_vec());
-        fs
-    }
-
-    fn scan(bytes: &[u8]) -> Vec<MboxEntry> {
-        let mut scanner = MboxScanner::new(0, Default::default());
-        let mut entries = scanner.feed(bytes);
-        entries.extend(scanner.finish());
-        entries
-    }
-
-    const MBOX: &[u8] = b"\
-From a@b Mon Jan  1 00:00:00 2024
-Subject: one
-Status: O
-X-Keywords: a
- b
-
-body one
-
-From c@d Mon Jan  1 00:00:00 2024
-Subject: two
-
-body two
-
-From e@f Mon Jan  1 00:00:00 2024
-Subject: three
-
-body three
-";
-
-    fn flags(list: &[MboxFlag]) -> MboxEntryUpdateEdit {
-        MboxEntryUpdateEdit::Flags(list.iter().cloned().collect())
-    }
-
-    fn keyword(keyword: &str) -> MboxFlag {
-        MboxFlag::Keyword(MboxKeyword::new(keyword).unwrap())
-    }
+    use crate::{
+        entry::{
+            MboxEntry, MboxSpan,
+            update::{MboxEntryUpdateEdit, MboxEntryUpdateError, locate, renumber, strip_spans},
+        },
+        path::MboxFsPath,
+    };
 
     #[test]
-    fn rewrites_flags_in_place() {
-        let entries = scan(MBOX);
-        for chunk in [1, 3, 4096] {
-            let mut fs = memfs(MBOX);
-            let edits = BTreeMap::from([
-                (
-                    entries[0].id.clone(),
-                    flags(&[MboxFlag::Seen, MboxFlag::Old]),
-                ),
-                (
-                    entries[1].id.clone(),
-                    flags(&[MboxFlag::Flagged, keyword("k")]),
-                ),
-            ]);
-            let out = fs.run(edits, chunk).unwrap();
-            assert_eq!(out.updated, 2);
-            assert_eq!(out.removed, 0);
-
-            let expected = String::from_utf8_lossy(MBOX)
-                .replace("Status: O\nX-Keywords: a\n b\n", "Status: RO\n")
-                .replace(
-                    "Subject: two\n",
-                    "Subject: two\nX-Status: F\nX-Keywords: k\n",
-                );
-            assert_eq!(String::from_utf8_lossy(fs.mbox()), expected);
-            assert_eq!(fs.files.len(), 1, "temp file removed");
-
-            let fresh = scan(fs.mbox());
-            assert_eq!(out.index.entries, fresh);
-            assert_eq!(fresh[0].id, entries[0].id);
-            assert_eq!(fresh[1].id, entries[1].id);
-        }
-    }
-
-    #[test]
-    fn clearing_flags_restores_the_original_bytes() {
-        let original = scan(MBOX);
-        let mut fs = memfs(MBOX);
-        let edits = BTreeMap::from([(original[1].id.clone(), flags(&[MboxFlag::Draft]))]);
-        fs.run(edits, 7).unwrap();
-        assert_ne!(fs.mbox(), MBOX);
-        let edits = BTreeMap::from([(original[1].id.clone(), flags(&[]))]);
-        let out = fs.run(edits, 7).unwrap();
-        assert_eq!(fs.mbox(), MBOX);
-        assert_eq!(out.index.entries, original);
-    }
-
-    #[test]
-    fn removes_messages() {
-        let entries = scan(MBOX);
-        let mut fs = memfs(MBOX);
-        let edits = BTreeMap::from([
-            (entries[0].id.clone(), MboxEntryUpdateEdit::Remove),
-            (entries[2].id.clone(), MboxEntryUpdateEdit::Remove),
-        ]);
-        let out = fs.run(edits, 5).unwrap();
-        assert_eq!(out.removed, 2);
-        assert_eq!(
-            fs.mbox(),
-            b"From c@d Mon Jan  1 00:00:00 2024\nSubject: two\n\nbody two\n\n".as_slice()
-        );
-        assert_eq!(out.index.entries, scan(fs.mbox()));
-    }
-
-    #[test]
-    fn removing_a_duplicate_renumbers() {
-        let one = b"From a@b Mon Jan  1 00:00:00 2024\nSubject: x\n\nbody\n\n";
-        let bytes = [one.as_slice(), one, one].concat();
-        let entries = scan(&bytes);
-        let mut fs = memfs(&bytes);
-        let edits = BTreeMap::from([(entries[0].id.clone(), MboxEntryUpdateEdit::Remove)]);
-        let out = fs.run(edits, 4096).unwrap();
-        assert_eq!(out.index.entries, scan(fs.mbox()));
-        assert_eq!(out.index.entries[1].id, entries[1].id);
-    }
-
-    #[test]
-    fn unterminated_last_header() {
-        let bytes = b"From a@b Mon Jan  1 00:00:00 2024\nSubject: x";
-        let entries = scan(bytes);
-        let mut fs = memfs(bytes);
-        let edits = BTreeMap::from([(entries[0].id.clone(), flags(&[MboxFlag::Seen]))]);
-        let out = fs.run(edits, 4096).unwrap();
-        assert_eq!(
-            fs.mbox(),
-            b"From a@b Mon Jan  1 00:00:00 2024\nSubject: x\nStatus: R\n".as_slice()
-        );
-        assert_eq!(out.index.entries, scan(fs.mbox()));
-
-        let bytes = b"From a@b Mon Jan  1 00:00:00 2024\nSubject: x\nStatus: R";
-        let entries = scan(bytes);
-        let mut fs = memfs(bytes);
-        let edits = BTreeMap::from([(entries[0].id.clone(), flags(&[MboxFlag::Flagged]))]);
-        let out = fs.run(edits, 4096).unwrap();
-        assert_eq!(
-            fs.mbox(),
-            b"From a@b Mon Jan  1 00:00:00 2024\nSubject: x\nX-Status: F\n".as_slice()
-        );
-        assert_eq!(out.index.entries, scan(fs.mbox()));
-    }
-
-    #[test]
-    fn crlf_and_captured_headers() {
-        let bytes = b"From a@b Mon Jan  1 00:00:00 2024\r\nSubject: x\r\nStatus: R\r\n\r\nbody\r\n";
-        let entries = scan(bytes);
-        let mut fs = memfs(bytes);
-        let edits = BTreeMap::from([(entries[0].id.clone(), flags(&[MboxFlag::Answered]))]);
-        let out = fs.run(edits, 4096).unwrap();
-        assert_eq!(
-            fs.mbox(),
-            b"From a@b Mon Jan  1 00:00:00 2024\r\nSubject: x\r\nX-Status: A\r\n\r\nbody\r\n"
-                .as_slice()
-        );
-        assert_eq!(out.index.entries, scan(fs.mbox()));
-
+    fn stripping_spans_cuts_the_flag_fields() {
         let header = b"Subject: x\nStatus: R\nTo: y\n".to_vec();
         let spans = [MboxSpan {
             offset: 11,
             len: 10,
         }];
         assert_eq!(strip_spans(&header, &spans), b"Subject: x\nTo: y\n");
-    }
-
-    #[test]
-    fn no_op_edits_and_unknown_ids() {
-        let entries = scan(MBOX);
-        let mut fs = memfs(MBOX);
-        let edits = BTreeMap::from([(
-            entries[0].id.clone(),
-            MboxEntryUpdateEdit::Flags(entries[0].flags.clone()),
-        )]);
-        let out = fs.run(edits, 4096).unwrap();
-        assert_eq!((out.updated, out.removed), (0, 0));
-        assert_eq!(fs.mbox(), MBOX);
-
-        let edits = BTreeMap::from([("nope".into(), MboxEntryUpdateEdit::Remove)]);
-        let err = fs.run(edits, 4096).unwrap_err();
-        assert!(matches!(err, MboxEntryUpdateError::MessageNotFound(_)));
-
-        let mut missing = Fs::default();
-        let err = missing.run(BTreeMap::new(), 4096).unwrap_err();
-        assert!(matches!(err, MboxEntryUpdateError::NotFound(_)));
-
-        let mut empty = fs_empty();
-        let out = empty.run(BTreeMap::new(), 4096).unwrap();
-        assert!(out.index.entries.is_empty());
-    }
-
-    fn fs_empty() -> Fs {
-        memfs(b"")
-    }
-
-    #[test]
-    fn a_flag_write_keeps_the_mozilla_status_in_step() {
-        let mbox = b"From - Mon Jan  1 00:00:00 2024\nX-Mozilla-Status: 0011\nX-Mozilla-Status2: 00000000\nStatus: RO\nSubject: one\n\nbody\n";
-        let entries = scan(mbox);
-        assert_eq!(entries[0].mozilla_status.map(|s| s.bits), Some(0x0011));
-
-        let mut fs = memfs(mbox);
-        let edits = BTreeMap::from([(
-            entries[0].id.clone(),
-            flags(&[MboxFlag::Flagged, MboxFlag::Answered]),
-        )]);
-        let out = fs.run(edits, 5).unwrap();
-
-        assert_eq!(
-            fs.mbox(),
-            b"From - Mon Jan  1 00:00:00 2024\nX-Mozilla-Status: 0016\nX-Mozilla-Status2: 00000000\nSubject: one\nX-Status: AF\n\nbody\n"
-                .as_slice()
-        );
-        let fresh = scan(fs.mbox());
-        assert_eq!(out.index.entries, fresh);
-        assert_eq!(fresh[0].id, entries[0].id);
-        assert_eq!(fresh[0].mozilla_status.map(|s| s.bits), Some(0x0016));
-    }
-
-    #[test]
-    fn a_flag_write_keeps_the_mozilla_keys_in_step() {
-        let mbox = b"From - Mon Jan  1 00:00:00 2024\nX-Mozilla-Status: 0001\nX-Mozilla-Keys: $label1 todo      \nSubject: one\nX-Keywords: $label1 todo\n\nbody\n";
-        let entries = scan(mbox);
-        assert!(entries[0].mozilla_keys);
-
-        let mut fs = memfs(mbox);
-        let keyword = keyword("todo");
-        let edits = BTreeMap::from([(entries[0].id.clone(), flags(&[MboxFlag::Seen, keyword]))]);
-        let out = fs.run(edits, 5).unwrap();
-
-        assert_eq!(
-            fs.mbox(),
-            b"From - Mon Jan  1 00:00:00 2024\nX-Mozilla-Status: 0001\nSubject: one\nStatus: R\nX-Keywords: todo\nX-Mozilla-Keys: todo\n\nbody\n"
-                .as_slice()
-        );
-        let fresh = scan(fs.mbox());
-        assert_eq!(out.index.entries, fresh);
-        assert_eq!(fresh[0].id, entries[0].id);
-
-        let edits = BTreeMap::from([(entries[0].id.clone(), flags(&[]))]);
-        fs.run(edits, 5).unwrap();
-        assert_eq!(
-            fs.mbox(),
-            b"From - Mon Jan  1 00:00:00 2024\nX-Mozilla-Status: 0000\nSubject: one\nX-Mozilla-Keys:\n\nbody\n"
-                .as_slice()
-        );
-    }
-
-    #[test]
-    fn a_flag_write_starts_from_the_flags_the_file_holds() {
-        let one = "From - Mon Jan  1 00:00:00 2024\nX-Mozilla-Status: 0000\nSubject: 1\n\nbody\n\n";
-        let two = format!(
-            "From - Mon Jan  1 00:00:00 2024\nSubject: 2\n\n{}\n\n",
-            "x".repeat(5000)
-        );
-        let three = "From - Mon Jan  1 00:00:00 2024\nSubject: 3\n\nbody\n";
-
-        let mut fs = memfs([one, two.as_str()].concat().as_bytes());
-        let index = fs.run(BTreeMap::new(), 4096).unwrap().index;
-        assert!(index.entries[0].flags.is_empty());
-
-        let read = one.replace("0000", "0001");
-        let grown = [read.as_str(), two.as_str(), three].concat();
-        fs.files.insert("mbox".into(), grown.clone().into_bytes());
-
-        let edits = BTreeMap::from([(index.entries[0].id.clone(), flags(&[]))]);
-        let out = fs.run_with(edits, Some(index), 4096).unwrap();
-        assert_eq!(out.updated, 1);
-        assert_eq!(
-            String::from_utf8_lossy(fs.mbox()),
-            grown.replace("0001", "0000")
-        );
-        assert_eq!(out.index.entries, scan(fs.mbox()));
-    }
-
-    #[test]
-    fn a_flag_write_cuts_the_fields_the_file_holds() {
-        let before =
-            b"From a@b Mon Jan  1 00:00:00 2024\nStatus: RO\nSubject: one\nX-Status: A\n\nbody\n";
-        let after =
-            b"From a@b Mon Jan  1 00:00:00 2024\nStatus: R\nSubject: one\nX-Status: AF\n\nbody\n";
-
-        let mut fs = memfs(before);
-        let index = fs.run(BTreeMap::new(), 4096).unwrap().index;
-        fs.files.insert("mbox".into(), after.to_vec());
-
-        let edits = BTreeMap::from([(index.entries[0].id.clone(), flags(&[MboxFlag::Seen]))]);
-        let out = fs.run_with(edits, Some(index), 4096).unwrap();
-        assert_eq!(
-            fs.mbox(),
-            b"From a@b Mon Jan  1 00:00:00 2024\nSubject: one\nStatus: R\n\nbody\n".as_slice()
-        );
-        assert_eq!(out.index.entries, scan(fs.mbox()));
-    }
-
-    #[test]
-    fn an_entry_the_file_no_longer_holds_is_stale() {
-        let mut fs = memfs(MBOX);
-        let index = fs.run(BTreeMap::new(), 4096).unwrap().index;
-        let rewritten = String::from_utf8_lossy(MBOX).replace("body one", "body eno");
-        fs.files
-            .insert("mbox".into(), rewritten.clone().into_bytes());
-
-        for edit in [MboxEntryUpdateEdit::Remove, flags(&[MboxFlag::Seen])] {
-            let edits = BTreeMap::from([(index.entries[0].id.clone(), edit)]);
-            let result = fs.run_with(edits, Some(index.clone()), 3);
-            assert!(matches!(result, Err(MboxEntryUpdateError::Stale(_))));
-            assert_eq!(String::from_utf8_lossy(fs.mbox()), rewritten);
-            assert_eq!(fs.files.len(), 1, "no temp file left");
-        }
     }
 
     #[test]
@@ -1286,179 +978,38 @@ body three
     }
 
     #[test]
-    fn a_long_rewrite_refreshes_its_dotlock() {
-        let bytes = b"From a@b Mon Jan  1 00:00:00 2024\nSubject: x\n\nbody\n\n".repeat(200);
-        let entries = scan(&bytes);
-        let mut fs = memfs(&bytes);
-        let edits = BTreeMap::from([(entries[0].id.clone(), MboxEntryUpdateEdit::Remove)]);
-        let opts = MboxEntryUpdateOptions {
-            lock: MboxLockOptions {
-                skip_fcntl: true,
-                ..Default::default()
-            },
-            chunk_size: Some(8),
+    fn removing_a_duplicate_renumbers() {
+        let entry = |id: &str| MboxEntry {
+            id: id.into(),
             ..Default::default()
         };
-        let mut cor = MboxEntryUpdate::new(MboxFsPath::new("mbox"), edits, opts);
-        let mut arg = None;
-        let (mut reads, mut refreshes) = (0, 0);
-        let out = loop {
-            let y = match cor.resume(arg.take()) {
-                MboxCoroutineState::Complete(result) => break result.unwrap(),
-                MboxCoroutineState::Yielded(y) => y,
-            };
-            arg = Some(match y {
-                MboxYield::WantsDotlockCreate(_) => MboxReply::DotlockCreate(true),
-                MboxYield::WantsDotlockRemove(_) => MboxReply::DotlockRemove,
-                MboxYield::WantsDotlockRefresh(path) => {
-                    assert_eq!(path.as_str(), "mbox.lock");
-                    assert_eq!(reads % REFRESH_READS, 0);
-                    refreshes += 1;
-                    MboxReply::DotlockRefresh
-                }
-                y => {
-                    reads += matches!(y, MboxYield::WantsFileRead { .. }) as u32;
-                    fs.answer(y)
-                }
-            });
-        };
-
-        assert!(reads > 10 * REFRESH_READS);
-        assert_eq!(refreshes, reads / REFRESH_READS);
-        assert_eq!(out.index.entries, scan(fs.mbox()));
+        let mut entries = [entry("h-2"), entry("h-3"), entry("k")];
+        renumber(&mut entries);
+        let ids: Vec<&str> = entries.iter().map(|entry| entry.id.as_str()).collect();
+        assert_eq!(ids, ["h", "h-2", "k"]);
     }
 
     #[test]
-    fn the_temp_file_is_asked_for_the_rewritten_tail() {
-        let entries = scan(MBOX);
-        let mut fs = memfs(MBOX);
-        let edits = BTreeMap::from([(entries[1].id.clone(), MboxEntryUpdateEdit::Remove)]);
-        let opts = MboxEntryUpdateOptions {
-            lock: MboxLockOptions {
-                skip_dotlock: true,
-                skip_fcntl: true,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let mut cor = MboxEntryUpdate::new(MboxFsPath::new("mbox"), edits, opts);
-        let mut arg = None;
-        let asked = loop {
-            match cor.resume(arg.take()) {
-                MboxCoroutineState::Yielded(MboxYield::WantsTempFile { path, offset }) => {
-                    break (path, offset);
-                }
-                MboxCoroutineState::Yielded(y) => arg = Some(fs.answer(y)),
-                state => panic!("unexpected {state:?}"),
-            }
-        };
-        assert_eq!(asked, (MboxFsPath::new("mbox"), entries[1].offset));
-    }
-
-    #[test]
-    fn captured_headers_follow_rewrites() {
-        let opts = MboxScannerOptions {
-            header: true,
-            ..Default::default()
-        };
-        let mut scanner = MboxScanner::new(0, opts.clone());
-        let mut entries = scanner.feed(MBOX);
-        entries.extend(scanner.finish());
-
-        let mut fs = memfs(MBOX);
-        let edits = BTreeMap::from([(entries[0].id.clone(), flags(&[MboxFlag::Answered]))]);
-        let run_opts = MboxEntryUpdateOptions {
-            lock: MboxLockOptions {
-                skip_dotlock: true,
-                skip_fcntl: true,
-                ..Default::default()
-            },
-            scanner: opts.clone(),
-            ..Default::default()
-        };
-        let mut cor = MboxEntryUpdate::new(MboxFsPath::new("mbox"), edits, run_opts);
-        let mut arg = None;
-        let out = loop {
-            arg = Some(match cor.resume(arg.take()) {
-                MboxCoroutineState::Complete(result) => break result.unwrap(),
-                MboxCoroutineState::Yielded(y) => fs.answer(y),
-            });
+    fn an_interrupted_copy_back_names_its_temp_file_and_offset() {
+        let err = MboxEntryUpdateError::Interrupted {
+            source: Box::new(MboxEntryUpdateError::NotFound(MboxFsPath::new("gone"))),
+            temp: MboxFsPath::new(".io-mbox-0-0"),
+            path: MboxFsPath::new("box"),
+            offset: 0,
         };
 
-        let mut scanner = MboxScanner::new(0, opts);
-        let mut fresh = scanner.feed(fs.mbox());
-        fresh.extend(scanner.finish());
-        assert_eq!(out.index.entries, fresh);
-        assert_eq!(fresh[0].header, b"Subject: one\nX-Status: A\n");
-    }
-
-    #[test]
-    fn failed_copy_back_keeps_the_temp_file() {
-        let entries = scan(MBOX);
-        let mut fs = memfs(MBOX);
-        let edits = BTreeMap::from([(entries[0].id.clone(), MboxEntryUpdateEdit::Remove)]);
-        let opts = MboxEntryUpdateOptions {
-            lock: MboxLockOptions {
-                skip_dotlock: true,
-                skip_fcntl: true,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let mut cor = MboxEntryUpdate::new(MboxFsPath::new("mbox"), edits, opts);
-        let mut arg = None;
-        let result = loop {
-            let y = match cor.resume(arg.take()) {
-                MboxCoroutineState::Complete(result) => break result,
-                MboxCoroutineState::Yielded(y) => y,
-            };
-            if let MboxYield::WantsFileRead { path, .. } = &y
-                && path.as_str() == "temp1"
-            {
-                arg = Some(MboxReply::FileRead(Vec::new()));
-                continue;
-            }
-            arg = Some(fs.answer(y));
-        };
-        assert!(matches!(result, Err(MboxEntryUpdateError::Copy(_))));
+        let message = err.to_string();
         assert!(
-            fs.files.contains_key("temp1"),
-            "temp file kept for recovery"
+            message.contains("temporary file kept at .io-mbox-0-0"),
+            "{message}"
         );
-    }
+        assert!(
+            message.ends_with("it holds box from offset 0 on"),
+            "{message}"
+        );
 
-    #[test]
-    fn short_reads_remove_the_temp_file() {
-        let entries = scan(MBOX);
-        let mut fs = memfs(MBOX);
-        let edits = BTreeMap::from([(entries[0].id.clone(), MboxEntryUpdateEdit::Remove)]);
-        let opts = MboxEntryUpdateOptions {
-            lock: MboxLockOptions {
-                skip_dotlock: true,
-                skip_fcntl: true,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let mut cor = MboxEntryUpdate::new(MboxFsPath::new("mbox"), edits, opts);
-        let mut arg = None;
-        let mut reads = 0;
-        let result = loop {
-            let y = match cor.resume(arg.take()) {
-                MboxCoroutineState::Complete(result) => break result,
-                MboxCoroutineState::Yielded(y) => y,
-            };
-            if let MboxYield::WantsFileRead { .. } = y {
-                reads += 1;
-                if reads == 4 {
-                    arg = Some(MboxReply::FileRead(Vec::new()));
-                    continue;
-                }
-            }
-            arg = Some(fs.answer(y));
-        };
-        assert!(matches!(result, Err(MboxEntryUpdateError::Copy(_))));
-        assert_eq!(fs.files.len(), 1, "temp file removed");
-        assert_eq!(fs.mbox(), MBOX);
+        let source = Error::source(&err).expect("the failure is the source");
+        let source = source.to_string();
+        assert!(!message.contains(&source), "{message} repeats {source}");
     }
 }

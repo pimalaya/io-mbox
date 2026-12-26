@@ -213,7 +213,10 @@ fn civil_from_days(z: i64) -> (i64, i64, i64) {
 
 #[cfg(test)]
 mod tests {
-    use crate::{from_line::MboxFromLine, scan::LINE_CAP};
+    use crate::from_line::MboxFromLine;
+
+    /// The longest line the scanner holds, as the spec says.
+    const LINE_CAP: usize = 4096;
 
     fn parse(line: &str) -> Option<MboxFromLine> {
         MboxFromLine::parse(line.as_bytes())

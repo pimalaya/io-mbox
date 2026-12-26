@@ -18,6 +18,9 @@ use alloc::{string::String, vec::Vec};
 
 use sha2::{Digest, Sha256};
 
+#[cfg(feature = "serde")]
+use serde::{Deserialize, Serialize};
+
 use crate::{coroutine::MboxFileMeta, entry::MboxEntry, scan::MboxScannerOptions};
 
 /// How many bytes at the end of the file [`MboxIndex::tail`] covers.
@@ -25,7 +28,7 @@ pub(crate) const TAIL_LEN: u64 = 4096;
 
 /// The entries of an mbox file and the file state they describe.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct MboxIndex {
     /// The file stat at scan time.
     pub meta: MboxFileMeta,
@@ -85,6 +88,14 @@ mod tests {
     };
 
     #[test]
+    fn tail_helpers() {
+        assert_eq!(tail_range(10), (0, 10));
+        assert_eq!(tail_range(10_000), (10_000 - 4096, 4096));
+        assert_eq!(tail_hash(b"").len(), 32);
+        assert_ne!(tail_hash(b"a"), tail_hash(b"b"));
+    }
+
+    #[test]
     fn lookups() {
         let index = MboxIndex {
             entries: vec![
@@ -110,13 +121,5 @@ mod tests {
         assert_eq!(index.messages().count(), 1);
         assert_eq!(index.next_offset(0), 10);
         assert_eq!(index.next_offset(1), 20);
-    }
-
-    #[test]
-    fn tail_helpers() {
-        assert_eq!(tail_range(10), (0, 10));
-        assert_eq!(tail_range(10_000), (10_000 - 4096, 4096));
-        assert_eq!(tail_hash(b"").len(), 32);
-        assert_ne!(tail_hash(b"a"), tail_hash(b"b"));
     }
 }

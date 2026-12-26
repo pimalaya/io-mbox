@@ -16,7 +16,8 @@ Everything below documents only what differs from the Pimalaya standards.
 The I/O-free coroutines are the featureless no_std core; every cargo feature only gates additional code and dependencies on top. Check the core stays no_std and each layer still builds:
 
 - no default features: the pure no_std core, no std, no filesystem, no parser.
-- client: the std-blocking driver over the filesystem, with fcntl locks through libc on Unix.
+- client: the `MboxRun` and `MboxRunAsync` commands, their error and the `MboxSession`, still no_std; the crate builds no host.
+- std: the lock host, the filesystem module of a catalogue (io-fs-std's `FsHostStd` with the locks beside it), with fcntl locks through libc on Unix.
 - parser: mail-parser support exposing the parsed-entry helper.
 - serde: serde support for the index and its entries.
 - all features: the default set, plus anything gated behind docsrs.
@@ -32,7 +33,7 @@ nix develop --command cargo test --release --test corpus -- --ignored
 
 Private mailboxes can join the run through `IO_MBOX_CORPUS_DIR`, a colon-separated list of directories holding `.mbox` files. They are copied before use and never written.
 
-The interoperability test needs formail and GNU mailutils:
+The interoperability tests need procmail (formail, lockfile) and GNU mailutils:
 
 ```sh
 nix shell nixpkgs#procmail nixpkgs#mailutils -c nix develop --command cargo test --test interop -- --ignored

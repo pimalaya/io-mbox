@@ -1,50 +1,103 @@
+//! # Entry move
+//!
 //! I/O-free coroutine moving messages from one mbox to another.
 //!
-//! A move is a [`MboxEntryCopy`] followed by a [`MboxEntryUpdate`]
-//! removing the copied messages from the source. The two files are
-//! never locked together: a crash between the steps leaves the messages
-//! in both files, never in neither.
+//! A move is a [`mbox_entry_copy`] followed by a [`mbox_entry_update`]
+//! removing the copied messages from the source. The two files are never
+//! locked together: a crash between the steps leaves the messages in both
+//! files, never in neither.
 
-use core::{fmt, mem};
+use core::{error::Error, fmt};
 
-use alloc::{boxed::Box, collections::BTreeMap, string::String, vec::Vec};
+use alloc::{collections::BTreeMap, vec::Vec};
 
+use io_free::io::Io;
 use log::debug;
-use thiserror::Error;
 
 use crate::{
-    coroutine::*,
+    coroutine::MboxWriteIo,
     entry::{
         MboxEntry,
-        copy::{MboxEntryCopy, MboxEntryCopyError, MboxEntryCopyOptions},
+        copy::{MboxEntryCopyError, MboxEntryCopyOptions, mbox_entry_copy},
         update::{
-            MboxEntryUpdate, MboxEntryUpdateEdit, MboxEntryUpdateError, MboxEntryUpdateOptions,
+            MboxEntryUpdateEdit, MboxEntryUpdateError, MboxEntryUpdateOptions, mbox_entry_update,
         },
     },
     format::MboxFormat,
     index::MboxIndex,
-    lock::MboxLockOptions,
-    mbox_try,
+    lock::{MboxLockOptions, acquire::MboxLockAcquireError},
     path::MboxFsPath,
     scan::MboxScannerOptions,
 };
 
-/// Failure causes of a [`MboxEntryMove`] step.
-#[derive(Clone, Debug, Error)]
+/// Failure causes of [`mbox_entry_move`].
+#[derive(Clone, Debug)]
 pub enum MboxEntryMoveError {
     /// The messages could not be copied.
-    #[error(transparent)]
-    Copy(#[from] MboxEntryCopyError),
+    Copy(MboxEntryCopyError),
     /// The messages could not be removed from the source.
-    #[error(transparent)]
-    Update(#[from] MboxEntryUpdateError),
+    Update(MboxEntryUpdateError),
 }
 
-/// Options of a [`MboxEntryMove`].
+impl MboxEntryMoveError {
+    /// The lock error this move failed with, if any.
+    pub fn lock(&self) -> Option<&MboxLockAcquireError> {
+        match self {
+            Self::Copy(err) => err.lock(),
+            Self::Update(err) => err.lock(),
+        }
+    }
+
+    /// The mbox this move found replaced behind its locks, if any.
+    pub fn mbox_replaced(&self) -> Option<&MboxFsPath> {
+        match self {
+            Self::Copy(err) => err.mbox_replaced(),
+            Self::Update(err) => err.mbox_replaced(),
+        }
+    }
+
+    /// The mbox this move found changing on every pass of its sync, if any.
+    pub fn mbox_changing(&self) -> Option<&MboxFsPath> {
+        match self {
+            Self::Update(err) => err.mbox_changing(),
+            Self::Copy(_) => None,
+        }
+    }
+}
+
+impl fmt::Display for MboxEntryMoveError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Copy(err) => fmt::Display::fmt(err, f),
+            Self::Update(err) => fmt::Display::fmt(err, f),
+        }
+    }
+}
+
+impl Error for MboxEntryMoveError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Copy(err) => err.source(),
+            Self::Update(err) => err.source(),
+        }
+    }
+}
+
+impl From<MboxEntryCopyError> for MboxEntryMoveError {
+    fn from(err: MboxEntryCopyError) -> Self {
+        Self::Copy(err)
+    }
+}
+
+impl From<MboxEntryUpdateError> for MboxEntryMoveError {
+    fn from(err: MboxEntryUpdateError) -> Self {
+        Self::Update(err)
+    }
+}
+
+/// Options of [`mbox_entry_move`].
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct MboxEntryMoveOptions {
-    /// Index of the source, synced under lock before the removal.
-    pub index: Option<MboxIndex>,
     /// Format of both files, mboxrd when unset.
     pub format: MboxFormat,
     /// Locks to take on each file.
@@ -53,9 +106,15 @@ pub struct MboxEntryMoveOptions {
     pub scanner: MboxScannerOptions,
     /// Size of a read, 64 KiB when unset.
     pub chunk_size: Option<usize>,
+    /// Directory holding the temporary file of the source's rewrite, see
+    /// [`MboxEntryUpdateOptions::temp_dir`].
+    pub temp_dir: Option<MboxFsPath>,
+    /// Directory holding it when the one of the source refuses it, see
+    /// [`MboxEntryUpdateOptions::temp_fallback_dir`].
+    pub temp_fallback_dir: Option<MboxFsPath>,
 }
 
-/// Result of a [`MboxEntryMove`].
+/// Result of [`mbox_entry_move`].
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct MboxEntryMoveOutput {
     /// The moved messages, as appended to the target.
@@ -64,90 +123,43 @@ pub struct MboxEntryMoveOutput {
     pub index: MboxIndex,
 }
 
-/// Moves messages from one mbox to the end of another.
-#[derive(Debug)]
-pub struct MboxEntryMove {
-    src: MboxFsPath,
-    ids: Vec<String>,
-    opts: MboxEntryMoveOptions,
-    moved: Vec<MboxEntry>,
-    state: State,
-}
+/// Moves `entries` of the mbox at `src` to the end of the mbox at `dst`.
+///
+/// `index`, the index of the source, is synced under lock before the
+/// removal. Each step asks the wall clock when it uses it: a long copy
+/// leaves the removal judging the source's dotlock at its own time.
+pub async fn mbox_entry_move<V: MboxWriteIo>(
+    io: Io<V>,
+    src: &MboxFsPath,
+    dst: &MboxFsPath,
+    entries: &[MboxEntry],
+    index: Option<MboxIndex>,
+    opts: &MboxEntryMoveOptions,
+) -> Result<MboxEntryMoveOutput, MboxEntryMoveError> {
+    let copy_opts = MboxEntryCopyOptions {
+        format: opts.format,
+        lock: opts.lock.clone(),
+        scanner: opts.scanner.clone(),
+        chunk_size: opts.chunk_size,
+    };
+    let moved = mbox_entry_copy(io, src, dst, entries, &copy_opts).await?;
 
-impl MboxEntryMove {
-    /// Builds a coroutine moving `entries` of the mbox at `src` to the
-    /// mbox at `dst`.
-    pub fn new(
-        src: MboxFsPath,
-        dst: MboxFsPath,
-        entries: Vec<MboxEntry>,
-        opts: MboxEntryMoveOptions,
-    ) -> Self {
-        let ids = entries.iter().map(|entry| entry.id.clone()).collect();
-        let copy_opts = MboxEntryCopyOptions {
-            format: opts.format,
-            lock: opts.lock.clone(),
-            scanner: opts.scanner.clone(),
-            chunk_size: opts.chunk_size,
-        };
-        let copy = MboxEntryCopy::new(src.clone(), dst, entries, copy_opts);
-        Self {
-            src,
-            ids,
-            opts,
-            moved: Vec::new(),
-            state: State::Copy(Box::new(copy)),
-        }
-    }
-}
+    let edits: BTreeMap<_, _> = entries
+        .iter()
+        .map(|entry| (entry.id.clone(), MboxEntryUpdateEdit::Remove))
+        .collect();
+    let update_opts = MboxEntryUpdateOptions {
+        lock: opts.lock.clone(),
+        scanner: opts.scanner.clone(),
+        chunk_size: opts.chunk_size,
+        temp_dir: opts.temp_dir.clone(),
+        temp_fallback_dir: opts.temp_fallback_dir.clone(),
+    };
+    let output = mbox_entry_update(io, src, &edits, index, &update_opts).await?;
 
-impl MboxCoroutine for MboxEntryMove {
-    type Yield = MboxYield;
-    type Return = Result<MboxEntryMoveOutput, MboxEntryMoveError>;
-
-    fn resume(&mut self, arg: Option<MboxReply>) -> MboxCoroutineState<Self::Yield, Self::Return> {
-        match &mut self.state {
-            State::Copy(copy) => {
-                self.moved = mbox_try!(copy.as_mut(), arg);
-                let edits: BTreeMap<_, _> = self
-                    .ids
-                    .drain(..)
-                    .map(|id| (id, MboxEntryUpdateEdit::Remove))
-                    .collect();
-                let opts = MboxEntryUpdateOptions {
-                    index: self.opts.index.take(),
-                    lock: self.opts.lock.clone(),
-                    scanner: self.opts.scanner.clone(),
-                    chunk_size: self.opts.chunk_size,
-                };
-                let update = MboxEntryUpdate::new(self.src.clone(), edits, opts);
-                self.state = State::Remove(Box::new(update));
-                self.resume(None)
-            }
-            State::Remove(update) => {
-                let output = mbox_try!(update.as_mut(), arg);
-                debug!("moved mbox messages");
-                let entries = mem::take(&mut self.moved);
-                MboxCoroutineState::Complete(Ok(MboxEntryMoveOutput {
-                    entries,
-                    index: output.index,
-                }))
-            }
-        }
-    }
-}
-
-#[derive(Debug)]
-enum State {
-    Copy(Box<MboxEntryCopy>),
-    Remove(Box<MboxEntryUpdate>),
-}
-
-impl fmt::Display for State {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Copy(_) => f.write_str("copy messages"),
-            Self::Remove(_) => f.write_str("remove messages"),
-        }
-    }
+    debug!("moved mbox messages");
+    Ok(MboxEntryMoveOutput {
+        entries: moved,
+        index: output.index,
+    })
 }

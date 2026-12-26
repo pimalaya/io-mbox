@@ -1,0 +1,40 @@
+//! # On-disk catalogue
+//!
+//! [`OnDisk`]: a catalogue over io-mbox's lock host and io-time-std's
+//! time module, and the session of a store rooted in a temporary
+//! directory.
+
+#![allow(dead_code)]
+
+use std::env;
+
+use io_free::app;
+use io_mbox::{client::MboxSession, path::MboxFsPath};
+
+app! {
+    fs: io_mbox::lock::host;
+    time: io_time_std;
+}
+
+/// The catalogue the commands run on, and the session they are lent.
+pub struct OnDisk {
+    /// The catalogue.
+    pub app: App<'static>,
+    /// The session of the store.
+    pub session: MboxSession,
+}
+
+impl OnDisk {
+    /// Builds the catalogue, and the session of the store rooted at
+    /// `root`, the system's temporary directory as the fallback of
+    /// rewrites.
+    pub fn new(root: impl Into<MboxFsPath>) -> Self {
+        let mut session = MboxSession::new(root);
+        session.temp_fallback_dir = Some(MboxFsPath::from(env::temp_dir()));
+
+        Self {
+            app: App::new(&()),
+            session,
+        }
+    }
+}

@@ -1,3 +1,5 @@
+//! # Corpus
+//!
 //! Corpus suite: invariants every mbox must satisfy, with no hand-written
 //! expectation, so any mbox file can be dropped in.
 //!
@@ -28,6 +30,8 @@
 //! 6. an index built on the first half of the file and resumed after
 //!    the second half is appended equals a full scan.
 
+mod on_disk;
+
 use std::{
     collections::BTreeMap,
     env,
@@ -38,16 +42,19 @@ use std::{
 };
 
 use io_mbox::{
-    client::MboxClient,
+    client::MboxRun,
     entry::{MboxEntry, append::MboxEntryAppendItem, update::MboxEntryUpdateEdit},
     flag::{MboxFlag, MboxKeyword},
     format::MboxFormat,
     index::sync::MboxIndexSyncOutcome,
     lock::MboxLockOptions,
+    path::MboxFsPath,
     scan::{MboxScanner, MboxScannerOptions},
 };
 use mail_parser::{MessageParser, mailbox::mbox::MessageIterator};
 use tempfile::TempDir;
+
+use crate::on_disk::OnDisk;
 
 #[test]
 fn fixtures() {
@@ -95,11 +102,15 @@ fn large_file_streams() {
     }
     drop(big);
 
-    let client = client(&tmp, false);
+    let mut disk = disk(&tmp, false);
     let one = client_scan(&bytes, 1 << 16, false).len();
 
     let start = Instant::now();
-    let index = client.sync_index("big", None).unwrap().index;
+    let index = disk
+        .app
+        .mbox_index_sync_by_name(&disk.session, "big", None)
+        .unwrap()
+        .index;
     println!(
         "synced {} MB in {:?}",
         (bytes.len() * copies) >> 20,
@@ -143,16 +154,16 @@ fn mbox_files(dir: &Path) -> Vec<PathBuf> {
     files
 }
 
-fn client(tmp: &TempDir, content_length: bool) -> MboxClient {
-    let mut client = MboxClient::new(tmp.path());
-    client.scanner.content_length = content_length;
-    client.lock = MboxLockOptions {
+fn disk(tmp: &TempDir, content_length: bool) -> OnDisk {
+    let mut disk = OnDisk::new(tmp.path());
+    disk.session.scanner.content_length = content_length;
+    disk.session.lock = MboxLockOptions {
         timeout_secs: Some(1),
         ..Default::default()
     };
-    client.temp_dir = Some(tmp.path().join("tmp"));
+    disk.session.temp_dir = Some(MboxFsPath::from(tmp.path().join("tmp")));
     fs::create_dir_all(tmp.path().join("tmp")).unwrap();
-    client
+    disk
 }
 
 fn client_scan(bytes: &[u8], chunk: usize, content_length: bool) -> Vec<MboxEntry> {
@@ -177,13 +188,22 @@ fn check(path: &Path) {
 
     let tmp = TempDir::new().unwrap();
     fs::write(tmp.path().join("orig"), &bytes).unwrap();
-    let client = client(&tmp, content_length);
+    let mut disk = disk(&tmp, content_length);
 
-    let index = client.sync_index("orig", None).unwrap().index;
+    let index = disk
+        .app
+        .mbox_index_sync_by_name(&disk.session, "orig", None)
+        .unwrap()
+        .index;
     let entries = index.entries.clone();
     let messages: Vec<Vec<u8>> = entries
         .iter()
-        .map(|entry| client.get("orig", entry.clone()).unwrap().contents)
+        .map(|entry| {
+            disk.app
+                .mbox_entry_get_by_name(&disk.session, "orig", entry.clone())
+                .unwrap()
+                .contents
+        })
         .collect();
 
     // 1. differential against mail-parser
@@ -200,7 +220,7 @@ fn check(path: &Path) {
 
     // 2. chunk-size independence
     let reference = client_scan(&bytes, bytes.len().max(1), content_length);
-    assert_eq!(reference, entries, "{name}: client scan");
+    assert_eq!(reference, entries, "{name}: disk scan");
     let chunks: &[usize] = if bytes.len() < 1 << 20 {
         &[1, 7, 4096, 1 << 20]
     } else {
@@ -226,8 +246,9 @@ fn check(path: &Path) {
             (entry.id.clone(), MboxEntryUpdateEdit::Flags(flags))
         })
         .collect();
-    let out = client
-        .update("orig", flagged.clone(), Some(index.clone()))
+    let out = disk
+        .app
+        .mbox_entry_update_by_name(&disk.session, "orig", flagged.clone(), Some(index.clone()))
         .unwrap();
     let rewritten = fs::read(tmp.path().join("orig")).unwrap();
     let fresh = client_scan(&rewritten, 1 << 16, content_length);
@@ -260,7 +281,10 @@ fn check(path: &Path) {
             )
         })
         .collect();
-    let out = client.update("orig", restore, Some(out.index)).unwrap();
+    let out = disk
+        .app
+        .mbox_entry_update_by_name(&disk.session, "orig", restore, Some(out.index))
+        .unwrap();
     let restored = fs::read(tmp.path().join("orig")).unwrap();
     let fresh = client_scan(&restored, 1 << 16, content_length);
     assert_eq!(out.index.entries, fresh, "{name}: index after restore");
@@ -280,7 +304,10 @@ fn check(path: &Path) {
         .step_by(5)
         .map(|entry| (entry.id.clone(), MboxEntryUpdateEdit::Remove))
         .collect();
-    let out = client.update("orig", removed.clone(), None).unwrap();
+    let out = disk
+        .app
+        .mbox_entry_update_by_name(&disk.session, "orig", removed.clone(), None)
+        .unwrap();
     assert_eq!(out.removed, removed.len(), "{name}: removed count");
     let after = fs::read(tmp.path().join("orig")).unwrap();
     let fresh = client_scan(&after, 1 << 16, content_length);
@@ -297,15 +324,21 @@ fn check(path: &Path) {
             hash(&before.id),
             "{name}: id after removal"
         );
-        let got = client.get("orig", entry.clone()).unwrap().contents;
+        let got = disk
+            .app
+            .mbox_entry_get_by_name(&disk.session, "orig", entry.clone())
+            .unwrap()
+            .contents;
         assert_eq!(&got, *contents, "{name}: contents after removal");
     }
 
     // 5. append round trip, per write format
     for format in [MboxFormat::MboxO, MboxFormat::MboxRd, MboxFormat::MboxCl2] {
         let target = format!("append-{format}");
-        client.create_mbox(target.as_str()).unwrap();
-        let mut writer = client.clone();
+        disk.app
+            .mbox_create_by_name(&disk.session, target.as_str())
+            .unwrap();
+        let mut writer = disk.session.clone();
         writer.format = format;
         writer.scanner.content_length = format == MboxFormat::MboxCl2;
 
@@ -320,13 +353,23 @@ fn check(path: &Path) {
             })
             .collect();
         for chunk in items.chunks(100) {
-            writer.append(target.as_str(), chunk.to_vec()).unwrap();
+            disk.app
+                .mbox_entry_append_by_name(&writer, target.as_str(), chunk.to_vec())
+                .unwrap();
         }
 
-        let index = writer.sync_index(target.as_str(), None).unwrap().index;
+        let index = disk
+            .app
+            .mbox_index_sync_by_name(&writer, target.as_str(), None)
+            .unwrap()
+            .index;
         assert_eq!(index.entries.len(), entries.len(), "{name}: {format} count");
         for ((entry, original), before) in index.entries.iter().zip(&messages).zip(&entries) {
-            let got = writer.get(target.as_str(), entry.clone()).unwrap().contents;
+            let got = disk
+                .app
+                .mbox_entry_get_by_name(&writer, target.as_str(), entry.clone())
+                .unwrap()
+                .contents;
             assert_eq!(entry.flags, before.flags, "{name}: {format} flags");
             let sender = if before.sender.is_empty() || before.sender.contains(char::is_whitespace)
             {
@@ -351,9 +394,16 @@ fn check(path: &Path) {
     if entries.len() >= 2 {
         let half = entries[entries.len() / 2].offset as usize;
         fs::write(tmp.path().join("grow"), &bytes[..half]).unwrap();
-        let first = client.sync_index("grow", None).unwrap().index;
+        let first = disk
+            .app
+            .mbox_index_sync_by_name(&disk.session, "grow", None)
+            .unwrap()
+            .index;
         fs::write(tmp.path().join("grow"), &bytes).unwrap();
-        let out = client.sync_index("grow", Some(first)).unwrap();
+        let out = disk
+            .app
+            .mbox_index_sync_by_name(&disk.session, "grow", Some(first))
+            .unwrap();
         assert_eq!(
             out.outcome,
             MboxIndexSyncOutcome::Resumed,

@@ -3,7 +3,7 @@ name = "io-mbox"
 description = "mbox client library for Rust"
 version = "0.2.0"
 authors = ["Clément DOUIN (soywod) <pimalaya.org@posteo.net>"]
-rust-version = "1.88"
+rust-version = "1.92"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 categories = ["email", "filesystem", "no-std"]
@@ -17,38 +17,56 @@ all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
-default = ["client", "parser", "serde"]
-client = ["dep:libc"]
-parser = ["dep:mail-parser"]
-serde = ["dep:serde", "mail-parser?/serde"]
+default = ["client", "serde", "std"]
+client = []
+std = ["dep:io-fs-std", "dep:libc"]
+serde = ["dep:serde"]
+pim = ["client", "dep:io-pim", "dep:io-pimdir", "dep:secrecy"]
 
 [[example]]
 name = "std_list_entries"
 path = "examples/std_list_entries.rs"
-required-features = ["client"]
+required-features = ["client", "std"]
+
+[[test]]
+name = "client"
+path = "tests/client.rs"
+required-features = ["client", "std"]
 
 [[test]]
 name = "corpus"
 path = "tests/corpus.rs"
-required-features = ["client"]
+required-features = ["client", "std"]
 
 [[test]]
 name = "integration"
 path = "tests/integration.rs"
-required-features = ["client"]
+required-features = ["client", "std"]
+
+[[test]]
+name = "interop"
+path = "tests/interop.rs"
+required-features = ["client", "std"]
 
 [dev-dependencies]
 env_logger = "0.11"
+io-fs-std = { version = "0.1", default-features = false }
+io-time-std = { version = "0.1", default-features = false }
 mail-parser = "0.11"
 tempfile = "3.20"
 
 [dependencies]
+io-free = { version = "0.1", default-features = false }
+io-fs = { version = "0.1", default-features = false }
+io-fs-std = { version = "0.1", default-features = false, optional = true }
+io-pim = { version = "0.1", default-features = false, optional = true }
+io-pimdir = { version = "1", default-features = false, features = ["mail", "pim"], optional = true }
+io-time = { version = "0.1", default-features = false }
 log = { version = "0.4", default-features = false }
-mail-parser = { version = "0.11", default-features = false, optional = true }
 memchr = { version = "2", default-features = false }
+secrecy = { version = "0.10", default-features = false, optional = true }
 serde = { version = "1", default-features = false, features = ["alloc", "derive"], optional = true }
 sha2 = { version = "0.11", default-features = false }
-thiserror = { version = "2", default-features = false }
 
 [target.'cfg(unix)'.dependencies]
 libc = { version = "0.2", optional = true }
@@ -56,7 +74,16 @@ libc = { version = "0.2", optional = true }
 [target.'cfg(unix)'.dev-dependencies]
 libc = "0.2"
 
-[[test]]
-name = "interop"
-path = "tests/interop.rs"
-required-features = ["client"]
+[patch.crates-io]
+io-env = { git = "https://github.com/pimalaya/io-env", branch = "master" }
+io-free = { git = "https://github.com/pimalaya/io-free", branch = "master" }
+io-fs = { git = "https://github.com/pimalaya/io-fs", branch = "master" }
+io-fs-std = { git = "https://github.com/pimalaya/io-fs-std", branch = "master" }
+io-notify = { git = "https://github.com/pimalaya/io-notify", branch = "master" }
+io-pim = { git = "https://github.com/pimalaya/io-pim", branch = "master" }
+io-pimdir = { git = "https://github.com/pimalaya/io-pimdir", branch = "master" }
+io-process = { git = "https://github.com/pimalaya/io-process", branch = "master" }
+io-sasl = { git = "https://github.com/pimalaya/io-sasl", branch = "master" }
+io-time = { git = "https://github.com/pimalaya/io-time", branch = "master" }
+io-time-std = { git = "https://github.com/pimalaya/io-time-std", branch = "master" }
+pimalaya-config = { git = "https://github.com/pimalaya/config", branch = "master" }
