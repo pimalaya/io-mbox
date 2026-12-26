@@ -4,9 +4,9 @@ mbox client library for Rust
 
 This library is composed of 2 layers, both no_std, and a filesystem module:
 
-- Low-level **I/O-free** coroutines: `async fn` coroutines on [io-free](https://github.com/pimalaya/io-free), asking [io-fs](https://github.com/pimalaya/io-fs) and [io-time](https://github.com/pimalaya/io-time) requests, containing the whole mbox logic, usable anywhere
+- Low-level **I/O-free** coroutines: `async fn` coroutines on [io-free](https://github.com/io-free/io-free), asking [io-fs](https://github.com/io-free/io-fs) and [io-time](https://github.com/io-free/io-time) requests, containing the whole mbox logic, usable anywhere
 - High-level **commands** (`client` feature): `MboxRun` and `MboxRunAsync`, io-free's runners extended with every mbox operation, by path or by mailbox name, called on the application's `app!` catalogue
-- The **lock host** (`std` feature): the filesystem module of that catalogue, [io-fs-std](https://github.com/pimalaya/io-fs-std)'s own with the dotlocks and fcntl locks beside it
+- The **lock host** (`std` feature): the filesystem module of that catalogue, [io-fs-std](https://github.com/io-free/io-fs-std)'s own with the dotlocks and fcntl locks beside it
 
 ## Table of contents
 
